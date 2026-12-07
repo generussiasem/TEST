@@ -293,3 +293,12 @@ Deposit saldo portalpulsa punya menu sendiri (**Deposit Portalpulsa**, khusus ad
 ## Menu Katalog Paket (situs luar)
 
 Menu **Katalog Paket** (semua karyawan, rute `/katalog-paket`) menanam situs paket pihak lain lewat iframe, dengan tombol "Buka di tab baru" sebagai cadangan kalau situsnya memblokir tampilan tertanam. Alamat diatur admin di **Pengaturan → Katalog Paket (situs luar)** (disimpan di `app_state`, kosong = bawaan `https://kodebayar.web.id/`; hanya http/https yang diterima). Iframe memakai `sandbox` tanpa `allow-top-navigation`, jadi situs luar tidak bisa mengalihkan halaman aplikasi. Tidak ada migrasi.
+
+## Center Jabber (cadangan otomatis)
+
+Menu **Center Jabber** (admin) mengatur daftar alamat Jabber tujuan per provider (OkeConnect, portalpulsa).
+Center 1 dicoba dulu; bila tidak ada balasan sama sekali dalam N detik (5–20, bawaan 12) atau pesan
+dipantulkan server, perintah yang sama dikirim ke Center 2, dst. Daftar disimpan di tabel `app_state`
+(kunci `jabber_centers`) — tidak perlu migrasi baru. Bila daftar kosong, dipakai `JABBER_TARGET` /
+`PORTALPULSA_TARGET` seperti sebelumnya. Deposit portalpulsa tidak ikut cadangan.
+Endpoint: `GET/PUT /api/jabber-centers`, `POST /api/jabber-centers/tes` (cek saldo ke satu center).

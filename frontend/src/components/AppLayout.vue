@@ -51,6 +51,7 @@ const navItems = computed(() => {
     items.push({ to: "/karyawan", label: "Karyawan" });
     items.push({ to: "/pengaturan", label: "Pengaturan Toko" });
     items.push({ to: "/deposit-portalpulsa", label: "Deposit Portalpulsa" });
+    items.push({ to: "/center-jabber", label: "Center Jabber" });
   }
   return items;
 });

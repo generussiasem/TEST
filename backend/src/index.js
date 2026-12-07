@@ -2,7 +2,7 @@ import { Hono } from "hono";
 import { cors } from "hono/cors";
 import { sendJabberCommand, listenJabberMessages, setJabberReplyHook } from "./jabber.js";
 import { sendTelegramMessage } from "./telegram.js";
-import { placePpobOrder, recordPpobSale, cekTagihan, detectPpobStatus, cocokkanBalasanCek, extractTokenCode, syncPpobPrices, getPengaturanTokenPln, setPengaturanTokenPln, getPengaturanHarga, setPengaturanHarga, normalisasiPengaturanHarga, normalisasiUrlKatalog, KATALOG_PAKET_URL_DEFAULT, pratinjauHargaStandar, terapkanHargaStandarSemua, tentukanHargaEditManual, getProviderConfig, finalizePpobOrder, checkDistributorBalance, cekSaldoOtomatisDepositPending, batalkanDepositOtomatis, getDompetDepositOkeconnect, setDompetDepositOkeconnect, parseTagihanListrikDetail, parsePortalpulsaDetail, assertCfgComplete, kirimDepositPortalpulsa, parseDepositSusulan, selesaikanDepositSusulan, tandaiDepositKadaluwarsa, formatBarisDeposit } from "./ppob.js";
+import { placePpobOrder, recordPpobSale, cekTagihan, detectPpobStatus, cocokkanBalasanCek, extractTokenCode, syncPpobPrices, getPengaturanTokenPln, setPengaturanTokenPln, getPengaturanHarga, setPengaturanHarga, normalisasiPengaturanHarga, normalisasiUrlKatalog, KATALOG_PAKET_URL_DEFAULT, pratinjauHargaStandar, terapkanHargaStandarSemua, tentukanHargaEditManual, getProviderConfig, finalizePpobOrder, checkDistributorBalance, cekSaldoOtomatisDepositPending, batalkanDepositOtomatis, getDompetDepositOkeconnect, setDompetDepositOkeconnect, parseTagihanListrikDetail, parsePortalpulsaDetail, assertCfgComplete, kirimDepositPortalpulsa, parseDepositSusulan, selesaikanDepositSusulan, tandaiDepositKadaluwarsa, formatBarisDeposit, kirimJabberDenganCadangan, getCenterJabber, setCenterJabber, tesCenterJabber, bacaPindahCenterTerakhir, bacaSemuaCenter, NO_REPLY_DETIK, BATAS_JUMLAH_CENTER } from "./ppob.js";
 import { hashPassword, verifyPassword, createToken, requireAuth, requireAdmin } from "./auth.js";
 import { getEmployeeByChatId, handleLinkCommand, sendMainMenu, handleAdminCallback, handleAdminSessionMessage } from "./bot-admin.js";
 import { hitungAsetBersih, catatSnapshotModalHarian } from "./modal.js";
@@ -463,6 +463,45 @@ app.put("/api/katalog-paket-url", requireAdmin, async (c) => {
     return c.json({ ok: true, url: baru || KATALOG_PAKET_URL_DEFAULT, bawaan: baru === null });
   } catch (err) {
     return c.json({ ok: false, error: err.message }, 400);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// MENU "CENTER JABBER": daftar center (alamat Jabber tujuan perintah) per provider,
+// berurutan = prioritas. Center 1 dicoba dulu; kalau tidak membalas sama sekali
+// dalam N detik, perintah yang sama dikirim ke Center 2, dst. (lihat
+// kirimJabberDenganCadangan di ppob.js). Hanya admin.
+// ---------------------------------------------------------------------------
+app.get("/api/jabber-centers", requireAdmin, async (c) => {
+  const [okeconnect, portalpulsa, terakhirPindah] = await Promise.all([
+    getCenterJabber(c.env, "okeconnect"),
+    getCenterJabber(c.env, "portalpulsa"),
+    bacaPindahCenterTerakhir(c.env),
+  ]);
+  return c.json({ okeconnect, portalpulsa, terakhirPindah, batas: { jumlah: BATAS_JUMLAH_CENTER, detik: NO_REPLY_DETIK } });
+});
+app.put("/api/jabber-centers", requireAdmin, async (c) => {
+  try {
+    const { provider, centers, timeoutDetik } = await c.req.json();
+    const hasil = await setCenterJabber(c.env, provider, { centers, timeoutDetik });
+    return c.json({ ok: true, ...hasil });
+  } catch (err) {
+    return c.json({ ok: false, error: err.message }, 400);
+  }
+});
+// Uji satu center: kirim cek saldo (tidak memotong saldo) hanya ke center itu.
+// Selalu 200 — gagal-uji adalah HASIL uji, bukan error permintaan.
+app.post("/api/jabber-centers/tes", requireAdmin, async (c) => {
+  let body;
+  try {
+    body = await c.req.json();
+  } catch (_) {
+    return c.json({ ok: false, error: "JSON tidak valid" }, 400);
+  }
+  try {
+    return c.json(await tesCenterJabber(c.env, body.provider, body.center));
+  } catch (err) {
+    return c.json({ ok: false, error: err.message });
   }
 });
 
@@ -2183,10 +2222,7 @@ async function recheckOrder(env, order, { autoRecord } = {}) {
   // Balasan diterima kalau memuat ref order ATAU nomor tujuan (format "CEK.NOMOR"
   // belum tentu membalas dengan ref). Kalau template memuat {ref}, cukup ref.
   const expectTokens = template.includes("{ref}") ? [order.ref_id] : [order.ref_id, order.target].filter(Boolean);
-  const rawReply = await sendJabberCommand({
-    jid: cfg.jid,
-    password: cfg.password,
-    to: cfg.target,
+  const rawReply = await kirimJabberDenganCadangan(env, cfg, {
     body,
     expectTokens,
     refSeparator: cfg.separator,
@@ -2363,12 +2399,12 @@ async function prosesPesanJabber(env, text) {
 // selain itu semua admin aktif yang sudah /hubung ke Telegram. Matikan dengan
 // JABBER_FEED_OFF=1.
 // ---------------------------------------------------------------------------
-function labelProviderDariJid(env, from) {
+function labelProviderDariJid(env, from, semuaCenter = {}) {
   const f = String(from || "").toLowerCase();
-  const pp = String(env.PORTALPULSA_TARGET || "trx@im.portalpulsa.com").toLowerCase();
-  const oke = String(env.JABBER_TARGET || "okeconnect@gojabber.com").toLowerCase();
-  if (f === pp) return "portalpulsa";
-  if (f === oke) return "OkeConnect";
+  const pp = [String(env.PORTALPULSA_TARGET || "trx@im.portalpulsa.com").toLowerCase(), ...(semuaCenter.portalpulsa?.centers || [])];
+  const oke = [String(env.JABBER_TARGET || "okeconnect@gojabber.com").toLowerCase(), ...(semuaCenter.okeconnect?.centers || [])];
+  if (pp.includes(f)) return "portalpulsa";
+  if (oke.includes(f)) return "OkeConnect";
   return from || "?";
 }
 
@@ -2385,9 +2421,10 @@ async function teruskanJabberKeTelegram(env, { from, text, isError, sumber }) {
   }
   if (!chatIds.length) return;
 
+  const semuaCenter = await bacaSemuaCenter(env).catch(() => ({}));
   const wib = new Date(Date.now() + 7 * 3600 * 1000).toISOString().slice(11, 16);
   const isi = String(text).replace(/`/g, "'").slice(0, 3500); // backtick merusak blok kode Markdown
-  const pesan = `📨 *${labelProviderDariJid(env, from)}*${isError ? " ⚠️" : ""} · ${wib} · _${sumber}_\n\`\`\`\n${isi}\n\`\`\``;
+  const pesan = `📨 *${labelProviderDariJid(env, from, semuaCenter)}*${isError ? " ⚠️" : ""} · ${wib} · _${sumber}_\n\`\`\`\n${isi}\n\`\`\``;
   await Promise.all(chatIds.map((id) => sendTelegramMessage(env.TELEGRAM_BOT_TOKEN, id, pesan).catch(() => {})));
 }
 

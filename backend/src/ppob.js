@@ -345,6 +345,198 @@ export function getProviderConfig(env, provider) {
   };
 }
 
+// ---------------------------------------------------------------------------
+// CENTER JABBER + CADANGAN OTOMATIS. Tiap provider boleh punya >1 "center"
+// (alamat Jabber tujuan perintah, mis. center@mitra.orderkuota.com). Urutan
+// daftar = prioritas: Center 1 dicoba dulu; kalau TIDAK ADA balasan sama sekali
+// (ack pun tidak) dalam N detik, atau pesan dipantulkan server (BOUNCE), perintah
+// yang SAMA langsung dikirim ke Center 2, dst. Daftar disimpan di app_state
+// (kunci "jabber_centers", diatur lewat menu "Center Jabber"); kalau kosong,
+// dipakai target dari variabel JABBER_TARGET / PORTALPULSA_TARGET seperti dulu.
+//
+// RESIKO YANG DISADARI: "tidak ada balasan" tidak 100% membuktikan perintah tidak
+// diproses (center bisa saja lambat). OkeConnect memakai ref id R#... yang sama
+// di kedua center, jadi pengiriman ganda seharusnya ditolak provider (asumsi —
+// belum dikonfirmasi CS). portalpulsa TIDAK punya ref id, jadi di sana resiko
+// transaksi dobel lebih nyata. Itu sebabnya hanya Center yang diam total yang
+// ditinggalkan, dan perintah DEPOSIT sengaja tidak ikut cadangan.
+// ---------------------------------------------------------------------------
+export const JABBER_CENTERS_KEY = "jabber_centers";
+export const JABBER_PINDAH_KEY = "jabber_center_terakhir_pindah";
+export const BATAS_JUMLAH_CENTER = 5;
+export const NO_REPLY_DETIK = { min: 5, max: 20, bawaan: 12 };
+const PROVIDER_CENTER = ["okeconnect", "portalpulsa"];
+
+function jepitDetik(v) {
+  const n = Math.round(Number(v));
+  if (!Number.isFinite(n) || n <= 0) return NO_REPLY_DETIK.bawaan;
+  return Math.min(NO_REPLY_DETIK.max, Math.max(NO_REPLY_DETIK.min, n));
+}
+
+export function normalisasiJidCenter(v) {
+  const j = String(v ?? "").trim().toLowerCase();
+  if (!/^[^\s@\/<>"'&]+@[^\s@\/<>"'&]+\.[^\s@\/<>"'&]+$/.test(j)) {
+    throw new Error(`Alamat Jabber center tidak valid: "${String(v ?? "").trim()}" (contoh: center@mitra.orderkuota.com)`);
+  }
+  return j;
+}
+
+export function normalisasiCenters(list, timeoutDetik) {
+  const mentah = (Array.isArray(list) ? list : String(list ?? "").split(/[\n,;]+/))
+    .map((x) => String(x ?? "").trim())
+    .filter(Boolean);
+  const centers = [];
+  for (const m of mentah) {
+    const j = normalisasiJidCenter(m);
+    if (!centers.includes(j)) centers.push(j);
+  }
+  if (centers.length > BATAS_JUMLAH_CENTER) throw new Error(`Maksimal ${BATAS_JUMLAH_CENTER} center per provider.`);
+  return { centers, timeoutDetik: jepitDetik(timeoutDetik) };
+}
+
+export async function bacaSemuaCenter(env) {
+  const row = await env.DB.prepare("SELECT value FROM app_state WHERE key = ?").bind(JABBER_CENTERS_KEY).first();
+  if (!row?.value) return {};
+  try {
+    const v = JSON.parse(row.value);
+    return v && typeof v === "object" ? v : {};
+  } catch (_) {
+    return {};
+  }
+}
+
+/** Daftar center efektif satu provider: yang disimpan di menu, atau (kalau kosong) target dari env. */
+export async function getCenterJabber(env, provider) {
+  if (!PROVIDER_CENTER.includes(provider)) throw new Error('Provider harus "okeconnect" atau "portalpulsa".');
+  const bawaan = getProviderConfig(env, provider).target || "";
+  const semua = await bacaSemuaCenter(env);
+  const s = semua[provider] || {};
+  const tersimpan = (Array.isArray(s.centers) ? s.centers : []).map((x) => String(x).trim()).filter(Boolean);
+  return {
+    provider,
+    bawaan,
+    tersimpan,
+    centers: tersimpan.length ? tersimpan : bawaan ? [bawaan] : [],
+    timeoutDetik: jepitDetik(s.timeoutDetik),
+  };
+}
+
+export async function setCenterJabber(env, provider, { centers, timeoutDetik }) {
+  if (!PROVIDER_CENTER.includes(provider)) throw new Error('Provider harus "okeconnect" atau "portalpulsa".');
+  const baru = normalisasiCenters(centers, timeoutDetik);
+  const semua = await bacaSemuaCenter(env);
+  semua[provider] = baru;
+  await env.DB.prepare(
+    `INSERT INTO app_state (key, value, updated_at) VALUES (?, ?, datetime('now'))
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`
+  )
+    .bind(JABBER_CENTERS_KEY, JSON.stringify(semua))
+    .run();
+  return getCenterJabber(env, provider);
+}
+
+export async function bacaPindahCenterTerakhir(env) {
+  const row = await env.DB.prepare("SELECT value FROM app_state WHERE key = ?").bind(JABBER_PINDAH_KEY).first();
+  if (!row?.value) return null;
+  try {
+    return JSON.parse(row.value);
+  } catch (_) {
+    return null;
+  }
+}
+
+async function catatPindahCenter(env, provider, dari, ke, alasan) {
+  await env.DB.prepare(
+    `INSERT INTO app_state (key, value, updated_at) VALUES (?, ?, datetime('now'))
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`
+  )
+    .bind(JABBER_PINDAH_KEY, JSON.stringify({ provider, dari, ke, alasan, at: new Date().toISOString() }))
+    .run();
+}
+
+/**
+ * Kirim perintah Jabber dengan cadangan center. Pengganti langsung sendJabberCommand:
+ * parameternya sama, kecuali jid/password/to diambil dari cfg + daftar center.
+ * @param {Object} params - opsi sendJabberCommand (body, expectTokens, refSeparator, dst.)
+ * @param {Object} [opt]
+ * @param {boolean} [opt.cadangan=true] - false = hanya Center 1 (dipakai deposit)
+ * @param {Object} [opt.info] - diisi { centerDipakai, gagal:[{center, alasan}] } buat pemanggil
+ */
+export async function kirimJabberDenganCadangan(env, cfg, params, { cadangan = true, info = null } = {}) {
+  let centers = [cfg.target].filter(Boolean);
+  let timeoutDetik = NO_REPLY_DETIK.bawaan;
+  try {
+    const c = await getCenterJabber(env, cfg.provider);
+    if (c.centers.length) centers = c.centers;
+    timeoutDetik = c.timeoutDetik;
+  } catch (err) {
+    console.error("[center-jabber] gagal baca daftar center, pakai target bawaan:", err.message);
+  }
+  if (!cadangan) centers = centers.slice(0, 1);
+  if (!centers.length) throw new Error(`Center Jabber provider "${cfg.provider}" belum diisi.`);
+
+  const gagal = [];
+  if (info) {
+    info.gagal = gagal;
+    info.centerDipakai = null;
+  }
+  for (let i = 0; i < centers.length; i++) {
+    const terakhir = i === centers.length - 1;
+    try {
+      const hasil = await sendJabberCommand({
+        ...params,
+        jid: cfg.jid,
+        password: cfg.password,
+        to: centers[i],
+        // Center terakhir memakai batas waktu normal (tidak ada lagi cadangan).
+        noReplyTimeoutMs: terakhir ? null : timeoutDetik * 1000,
+      });
+      if (info) info.centerDipakai = centers[i];
+      if (gagal.length) {
+        console.warn(`[center-jabber] ${cfg.provider}: ${gagal.map((g) => g.center).join(", ")} diam — dialihkan ke ${centers[i]}`);
+        await catatPindahCenter(env, cfg.provider, gagal[gagal.length - 1].center, centers[i], gagal[gagal.length - 1].alasan).catch(() => {});
+      }
+      return hasil;
+    } catch (err) {
+      const bisaPindah = err && (err.code === "NO_REPLY" || err.code === "BOUNCE");
+      if (!bisaPindah) throw err; // login gagal, koneksi putus, dsb. — pindah center tidak menolong
+      gagal.push({ center: centers[i], alasan: err.code === "BOUNCE" ? "ditolak/dipantulkan server" : `tidak membalas dalam ${timeoutDetik} detik` });
+      if (terakhir) {
+        if (gagal.length > 1) err.message += ` (center sebelumnya juga gagal: ${gagal.slice(0, -1).map((g) => `${g.center} ${g.alasan}`).join("; ")})`;
+        throw err;
+      }
+    }
+  }
+}
+
+/** Uji satu center: kirim perintah cek saldo (tidak memotong saldo) HANYA ke center itu. */
+export async function tesCenterJabber(env, provider, center) {
+  if (!PROVIDER_CENTER.includes(provider)) throw new Error('Provider harus "okeconnect" atau "portalpulsa".');
+  const to = normalisasiJidCenter(center);
+  const cfg = getProviderConfig(env, provider);
+  assertCfgComplete({ ...cfg, target: to });
+  const body = provider === "portalpulsa" ? `S ${cfg.pin}` : `Saldo.${cfg.pin}`;
+  const samarkan = (t) => String(t ?? "").split(cfg.pin).join("•••");
+  const mulai = Date.now();
+  try {
+    const reply = await sendJabberCommand({
+      jid: cfg.jid,
+      password: cfg.password,
+      to,
+      body,
+      firstReplyIsFinal: provider !== "portalpulsa",
+      refSeparator: cfg.separator,
+      acceptAnyFromTarget: provider === "portalpulsa",
+      finalReplyPattern: POLA_BALASAN_SALDO,
+      skipFeedIf: () => true, // jangan banjiri Telegram admin dengan balasan uji
+      noReplyTimeoutMs: 15000,
+    });
+    return { ok: true, detik: Math.round((Date.now() - mulai) / 100) / 10, balasan: samarkan(reply).replace(/\s+/g, " ").trim().slice(0, 300) };
+  } catch (err) {
+    return { ok: false, kode: err.code || null, error: samarkan(err.message).slice(0, 300) };
+  }
+}
+
 // PENTING: cek kegagalan DULU (prioritas), baru sukses — dan waspadai kata
 // "berhasil"/"sukses" yang DINEGASIKAN (mis. "tidak berhasil", "belum sukses").
 export function detectPpobStatus(reply) {
@@ -629,14 +821,18 @@ export async function kirimDepositPortalpulsa(env, { bank, nominal, walletId, em
   if (!distributor) throw new Error("Dompet distributor portalpulsa belum ada — buat dulu di menu Dompet.");
 
   const body = `D ${bank} ${nominal} ${cfg.pin}`;
-  const result = await sendJabberCommand({
-    jid: cfg.jid,
-    password: cfg.password,
-    to: cfg.target,
-    body,
-    acceptAnyFromTarget: true,
-    collectHistory: true,
-  });
+  // Deposit TIDAK ikut cadangan center (cadangan: false): mengirim ulang "D BANK NOMINAL PIN"
+  // ke center lain bisa terbaca sebagai permintaan deposit baru (lihat catatan 3-tahap di atas).
+  const result = await kirimJabberDenganCadangan(
+    env,
+    cfg,
+    {
+      body,
+      acceptAnyFromTarget: true,
+      collectHistory: true,
+    },
+    { cadangan: false }
+  );
   // result = { text, history } karena collectHistory: true — gabung SEMUA
   // balasan yang masuk (ack tahap-1 + instruksi tahap-2), bukan cuma yang
   // terakhir, supaya jejaknya lengkap kalau perlu ditelusuri manual nanti.
@@ -810,10 +1006,7 @@ export async function cekTagihan(env, { productCode, target }) {
 
   let reply = null;
   try {
-    reply = await sendJabberCommand({
-      jid: cfg.jid,
-      password: cfg.password,
-      to: cfg.target,
+    reply = await kirimJabberDenganCadangan(env, cfg, {
       body,
       refSeparator: cfg.separator,
       acceptAnyFromTarget: cfg.provider === "portalpulsa",
@@ -963,16 +1156,19 @@ export async function placePpobOrder(env, { productCode, target, paidMethod = "t
 
   let status = "pending";
   let reply = null;
+  const infoCenter = {};
 
   try {
-    reply = await sendJabberCommand({
-      jid: cfg.jid,
-      password: cfg.password,
-      to: cfg.target,
-      body,
-      refSeparator: cfg.separator,
-      acceptAnyFromTarget: cfg.provider === "portalpulsa",
-    });
+    reply = await kirimJabberDenganCadangan(
+      env,
+      cfg,
+      {
+        body,
+        refSeparator: cfg.separator,
+        acceptAnyFromTarget: cfg.provider === "portalpulsa",
+      },
+      { info: infoCenter }
+    );
     status = detectPpobStatus(reply);
   } catch (err) {
     console.error("Jabber gagal untuk order", refId, ":", err.message, err.stack);
@@ -985,6 +1181,11 @@ export async function placePpobOrder(env, { productCode, target, paidMethod = "t
   }
 
   const tokenCode = status === "sukses" ? extractTokenCode(reply) : null;
+  // Jejak pindah center — ditempel SETELAH status & token dibaca dari balasan asli,
+  // supaya tidak mengganggu pembacaan balasan provider.
+  if (infoCenter.centerDipakai && infoCenter.gagal?.length) {
+    reply = `${reply}\n[Info routing: dikirim lewat center cadangan ${infoCenter.centerDipakai}; ${infoCenter.gagal.map((g) => `${g.center} ${g.alasan}`).join("; ")}]`;
+  }
   await env.DB.prepare(
     // AND status = 'pending': kalau Relay Jabber sudah lebih dulu menyimpan hasil
     // final (sukses/gagal) untuk order ini, jangan ditimpa lagi oleh hasil sesi ini.
@@ -1615,10 +1816,7 @@ export async function checkDistributorBalance(env, provider = "okeconnect", opts
   // portalpulsa, PLUS balasan susulannya tidak sempat ke-feed ke Telegram
   // karena sesi Worker sudah keburu tutup sebelum balasan itu datang.
   const firstReplyIsFinal = cfg.provider !== "portalpulsa";
-  const reply = await sendJabberCommand({
-    jid: cfg.jid,
-    password: cfg.password,
-    to: cfg.target,
+  const reply = await kirimJabberDenganCadangan(env, cfg, {
     body,
     firstReplyIsFinal,
     refSeparator: cfg.separator,

@@ -32,6 +32,12 @@ const routes = [
     meta: { requiresAdmin: true },
   },
   {
+    path: "/center-jabber",
+    name: "center-jabber",
+    component: () => import("./views/JabberCenter.vue"),
+    meta: { requiresAdmin: true },
+  },
+  {
     path: "/pengaturan",
     name: "pengaturan",
     component: () => import("./views/Pengaturan.vue"),

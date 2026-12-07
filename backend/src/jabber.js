@@ -213,16 +213,28 @@ async function readUntil(reader, predicate, timeoutMs = 15000) {
 // (lihat FINAL_REPLY_KEYWORDS) — kalau tidak diberi jalur ini, fungsi akan
 // menunggu penuh sampai timeout tiap kali dipanggil walau balasan yang benar
 // sudah masuk dari detik pertama, karena tidak pernah cocok kata kunci apapun.
-async function waitForFinalReply(reader, targetBareJid, expectedRefToken, expectedPrefix, timeoutMs = 25000, firstReplyIsFinal = false, acceptAnyFromTarget = false, finalReplyPattern = null, skipFeedIf = null) {
+async function waitForFinalReply(reader, targetBareJid, expectedRefToken, expectedPrefix, timeoutMs = 25000, firstReplyIsFinal = false, acceptAnyFromTarget = false, finalReplyPattern = null, skipFeedIf = null, noReplyTimeoutMs = null) {
   let buffer = "";
   const decoder = new TextDecoder();
   const deadline = Date.now() + timeoutMs;
+  // noReplyTimeoutMs (opsional): batas menunggu balasan PERTAMA saja. Kalau sampai
+  // batas ini belum ada satu pun balasan yang cocok (ack pun tidak), lempar error
+  // ber-code NO_REPLY — dipakai pindah ke Center cadangan (lihat
+  // kirimJabberDenganCadangan di ppob.js). Setelah ada balasan pertama, batas ini
+  // tidak berlaku lagi dan sisa waktu mengikuti timeoutMs seperti biasa.
+  const noReplyDeadline = noReplyTimeoutMs ? Date.now() + noReplyTimeoutMs : null;
   let latest = null;
   const historySeen = []; // semua balasan.text yang lewat sebelum final (buat collectHistory)
   const seenTexts = new Set();
   const feedSeen = new Set(); // dedup utk feed Telegram (lihat feedNewReplies)
   while (Date.now() < deadline) {
-    const remaining = deadline - Date.now();
+    if (!latest && noReplyDeadline && Date.now() >= noReplyDeadline) {
+      const e = new Error(`Timeout menunggu balasan XMPP dari ${targetBareJid}: tidak ada balasan sama sekali dalam ${Math.round(noReplyTimeoutMs / 1000)} detik`);
+      e.code = "NO_REPLY";
+      throw e;
+    }
+    const batas = !latest && noReplyDeadline ? Math.min(deadline, noReplyDeadline) : deadline;
+    const remaining = Math.max(0, batas - Date.now());
     const { value, done } = await Promise.race([
       reader.read(),
       new Promise((resolve) => setTimeout(() => resolve({ timeout: true }), remaining)),
@@ -253,7 +265,9 @@ async function waitForFinalReply(reader, targetBareJid, expectedRefToken, expect
   // tapi bukan berupa <message> (mis. cuma whitespace keep-alive, atau iq lain).
   console.log("[jabber-debug] TIMEOUT — buffer mentah 300 char terakhir:", buffer.slice(-300) || "(buffer kosong sama sekali)");
   const tokenLabel = [].concat(expectedRefToken || []).join(" / ") || "(tanpa token)";
-  throw new Error(`Timeout menunggu balasan XMPP dari ${targetBareJid} untuk ref ${tokenLabel}, tidak ada pesan yang cocok diterima`);
+  const errTimeout = new Error(`Timeout menunggu balasan XMPP dari ${targetBareJid} untuk ref ${tokenLabel}, tidak ada pesan yang cocok diterima`);
+  errTimeout.code = "NO_REPLY"; // tidak ada satu pun balasan yang cocok (latest masih null di titik ini)
+  throw errTimeout;
 }
 
 /**
@@ -441,6 +455,8 @@ export async function listenJabberMessages({ jid, password, to, timeoutMs = 2000
  *   TIDAK diteruskan ke Telegram (hook feed). Dipakai cek saldo otomatis supaya admin tidak
  *   kebanjiran pesan tiap beberapa menit (dan PIN di ack "'S <pin>' Telah kami terima" tidak
  *   terkirim berulang).
+ * @param {number} [opts.noReplyTimeoutMs] - kalau diisi, lempar error ber-code "NO_REPLY"
+ *   bila dalam batas ini belum ada satu pun balasan dari center (dipakai failover Center Jabber).
  * @param {RegExp} [opts.finalReplyPattern] - balasan yang cocok pola ini dianggap FINAL
  *   (berhenti menunggu) walau tidak mengandung kata kunci final umum. Dipakai cek
  *   saldo portalpulsa: balasan "Sisa saldo Anda saat ini: Rp ..." tidak memuat kata
@@ -461,6 +477,7 @@ export async function sendJabberCommand({
   collectHistory = false,
   finalReplyPattern = null,
   skipFeedIf = null,
+  noReplyTimeoutMs = null,
 }) {
   const session = await loginJabberSession(jid, password);
   const { reader, send, cleanup } = session;
@@ -488,9 +505,13 @@ export async function sendJabberCommand({
     // OkeConnect selalu mengulang persis "KODE.NOMOR" di awal balasannya.
     const bodySegments = body.split(refSeparator);
     const expectedPrefix = bodySegments.length >= 2 ? `${bodySegments[0]}${refSeparator}${bodySegments[1]}` : null;
-    const parsed = await waitForFinalReply(reader, targetBareJid, expectedRefToken, expectedPrefix, 25000, firstReplyIsFinal, acceptAnyFromTarget, finalReplyPattern, skipFeedIf);
+    const parsed = await waitForFinalReply(reader, targetBareJid, expectedRefToken, expectedPrefix, 25000, firstReplyIsFinal, acceptAnyFromTarget, finalReplyPattern, skipFeedIf, noReplyTimeoutMs);
     if (parsed.isError) {
-      throw new Error(parsed.text);
+      // BOUNCE = pesan dipantulkan server (mis. service-unavailable) — artinya TIDAK
+      // sampai ke center, jadi aman dialihkan ke center cadangan.
+      const e = new Error(parsed.text);
+      e.code = "BOUNCE";
+      throw e;
     }
     if (collectHistory) {
       // history sudah termasuk parsed.text di dalamnya (lihat waitForFinalReply)
