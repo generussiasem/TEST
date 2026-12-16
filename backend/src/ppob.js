@@ -1,5 +1,7 @@
 import { sendJabberCommand } from "./jabber.js";
 import { getOpenShiftId } from "./debt.js";
+import { klaimSekali } from "./anti-dobel.js";
+import { jalurOkeconnect, assertGatewayLengkap, okeconnectTrx, okeconnectSaldo, refIdKeHttp } from "./okeconnect-http.js";
 import { rencanaPakaiTitipan, stmtsPakaiTitipan } from "./debt.js";
 
 // ---------------------------------------------------------------------------
@@ -997,6 +999,11 @@ export async function cekTagihan(env, { productCode, target }) {
     throw new Error(`Kode produk "${productCode}" tidak ditemukan.`);
   }
   const cfg = getProviderConfig(env, product.provider);
+  // Mode IP: cek tagihan hanya untuk pascabayar (dikirim lewat Jabber). Produk prabayar
+  // TIDAK boleh lewat sini — perintah prabayar = transaksi sungguhan, bukan cek.
+  if (jalurOkeconnect(env, { pasca: isPostpaid(product) }) === "http") {
+    throw new Error("Cek tagihan hanya untuk produk pascabayar (tagihan/PDAM). Produk prabayar dibeli lewat menu order.");
+  }
   assertCfgComplete(cfg);
   const refId = "CEK" + Date.now();
   // Perilaku lama tidak berubah (suffix "A" kalau kategori pascabayar).
@@ -1098,7 +1105,12 @@ export async function placePpobOrder(env, { productCode, target, paidMethod = "t
   }
 
   const cfg = getProviderConfig(env, product.provider);
-  assertCfgComplete(cfg);
+  // OkeConnect prabayar lewat metode IP (gateway VPS) bila diaktifkan; pascabayar &
+  // portalpulsa tetap Jabber. jalurOkeconnect melempar error jelas kalau pascabayar
+  // butuh Jabber tapi kredensialnya belum diisi.
+  const lewatHttp = cfg.provider === "okeconnect" && jalurOkeconnect(env, { pasca: isPostpaid(product) }) === "http";
+  if (lewatHttp) assertGatewayLengkap(env);
+  else assertCfgComplete(cfg);
   const wallet = await env.DB.prepare(
     "SELECT * FROM wallets WHERE type = 'distributor_ppob' AND provider = ? LIMIT 1"
   )
@@ -1133,7 +1145,11 @@ export async function placePpobOrder(env, { productCode, target, paidMethod = "t
   let body;
   let pln;
   let targetTersimpan = target;
-  if (isPostpaid(product)) {
+  if (lewatHttp) {
+    // Ringkasan permintaan H2H TANPA kredensial (memberID/PIN/password ada di VPS).
+    // Awalan "H2H " dipakai recheckOrder untuk tahu order ini dikirim lewat jalur IP.
+    body = `H2H product=${productCode}&dest=${target}&refID=${refIdKeHttp(refId)}`;
+  } else if (isPostpaid(product)) {
     body = cfg.buildPascaBayarBody(productCode, target, cfg.pin, refId);
   } else if (cfg.provider === "portalpulsa" && isTokenPlnPortalpulsa(productCode, (pln = await getPengaturanTokenPln(env)))) {
     const { idpel, hp } = tentukanTargetTokenPln(target, pln);
@@ -1159,19 +1175,23 @@ export async function placePpobOrder(env, { productCode, target, paidMethod = "t
   const infoCenter = {};
 
   try {
-    reply = await kirimJabberDenganCadangan(
-      env,
-      cfg,
-      {
-        body,
-        refSeparator: cfg.separator,
-        acceptAnyFromTarget: cfg.provider === "portalpulsa",
-      },
-      { info: infoCenter }
-    );
+    // Jawaban H2H langsung biasanya hanya "akan diproses" (pending) atau GAGAL seketika;
+    // hasil akhir SUKSES/GAGAL datang lewat callback (/callback/okeconnect/:secret) atau cek ulang.
+    reply = lewatHttp
+      ? await okeconnectTrx(env, { product: productCode, dest: target, refId })
+      : await kirimJabberDenganCadangan(
+          env,
+          cfg,
+          {
+            body,
+            refSeparator: cfg.separator,
+            acceptAnyFromTarget: cfg.provider === "portalpulsa",
+          },
+          { info: infoCenter }
+        );
     status = detectPpobStatus(reply);
   } catch (err) {
-    console.error("Jabber gagal untuk order", refId, ":", err.message, err.stack);
+    console.error("Pengiriman ke provider gagal untuk order", refId, ":", err.message, err.stack);
     // Perintah SUDAH dikirim ke provider sebelum error ini muncul, jadi order
     // bisa saja tetap diproses. Pesan dibuat jelas supaya kasir tidak kirim ulang.
     reply = /^Timeout menunggu balasan/.test(err.message)
@@ -1318,7 +1338,24 @@ export async function recordPpobSale(env, { product, wallet, refId, target, sell
  * DAN bot Telegram admin/kasir (menu "Konfirmasi Order PPOB") — supaya kedua
  * jalur itu benar-benar satu logika yang sama, bukan diduplikasi & bisa beda
  * perilaku. Lempar Error kalau order tidak valid/sudah final. */
-export async function finalizePpobOrder(env, { refId, sellPrice, costTotal, tokenCode, paidMethod, contactId, sisaMethod, receiveWalletId, employeeId }) {
+// Pelindung dobel: dua permintaan konfirmasi untuk order yang SAMA yang tiba bersamaan
+// (tombol ditekan dua kali, kiriman ulang Telegram) sama-sama lolos cek `finalized`
+// di bawah (cek-lalu-tulis tidak atomik) dan mencatat penjualan dua kali. Klaim ini
+// membuat hanya satu yang jalan; setelah selesai klaim dilepas karena flag
+// `finalized` di database yang menjaga sesudahnya.
+export async function finalizePpobOrder(env, args) {
+  const klaim = await klaimSekali(env, `ppob-final:${args.refId}`, 2);
+  if (!klaim.pertama) {
+    throw new Error("Order ini sedang dicatat oleh permintaan lain (permintaan ganda diabaikan) — tunggu sebentar lalu cek riwayat sebelum mencatat ulang.");
+  }
+  try {
+    return await finalizePpobOrderTanpaGuard(env, args);
+  } finally {
+    await klaim.batal();
+  }
+}
+
+async function finalizePpobOrderTanpaGuard(env, { refId, sellPrice, costTotal, tokenCode, paidMethod, contactId, sisaMethod, receiveWalletId, employeeId }) {
   if (sellPrice === undefined || sellPrice === null) {
     throw new Error("sellPrice wajib diisi");
   }
@@ -1791,7 +1828,9 @@ const SARING_FEED_CEK_SALDO = (teks) => /^\s*'?S\s/i.test(teks) || /^\s*Sisa sal
 
 export async function checkDistributorBalance(env, provider = "okeconnect", opts = {}) {
   const cfg = getProviderConfig(env, provider);
-  assertCfgComplete(cfg);
+  const lewatHttp = cfg.provider === "okeconnect" && jalurOkeconnect(env) === "http";
+  if (lewatHttp) assertGatewayLengkap(env);
+  else assertCfgComplete(cfg);
 
   const wallet = await env.DB.prepare(
     "SELECT * FROM wallets WHERE type = 'distributor_ppob' AND provider = ? LIMIT 1"
@@ -1816,14 +1855,16 @@ export async function checkDistributorBalance(env, provider = "okeconnect", opts
   // portalpulsa, PLUS balasan susulannya tidak sempat ke-feed ke Telegram
   // karena sesi Worker sudah keburu tutup sebelum balasan itu datang.
   const firstReplyIsFinal = cfg.provider !== "portalpulsa";
-  const reply = await kirimJabberDenganCadangan(env, cfg, {
-    body,
-    firstReplyIsFinal,
-    refSeparator: cfg.separator,
-    acceptAnyFromTarget: cfg.provider === "portalpulsa",
-    finalReplyPattern: POLA_BALASAN_SALDO,
-    skipFeedIf: opts.senyap ? SARING_FEED_CEK_SALDO : null,
-  });
+  const reply = lewatHttp
+    ? await okeconnectSaldo(env) // H2H: GET /trx/balance -> "Saldo 284.939"
+    : await kirimJabberDenganCadangan(env, cfg, {
+        body,
+        firstReplyIsFinal,
+        refSeparator: cfg.separator,
+        acceptAnyFromTarget: cfg.provider === "portalpulsa",
+        finalReplyPattern: POLA_BALASAN_SALDO,
+        skipFeedIf: opts.senyap ? SARING_FEED_CEK_SALDO : null,
+      });
 
   const balance = parseBalanceReply(reply);
   if (balance === null) {

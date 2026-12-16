@@ -89,7 +89,27 @@ function waktu(iso) {
   }
 }
 
-onMounted(muat);
+// ---- Metode OkeConnect (IP/H2H via VPS atau Jabber) ----
+const gw = ref(null);
+const gwMemuat = ref(false);
+const gwError = ref("");
+const apiBase = import.meta.env.VITE_API_BASE || window.location.origin;
+async function cekGateway() {
+  gwMemuat.value = true;
+  gwError.value = "";
+  try {
+    gw.value = await api.get("/api/okeconnect-gateway");
+  } catch (err) {
+    gwError.value = err.message;
+  } finally {
+    gwMemuat.value = false;
+  }
+}
+
+onMounted(() => {
+  muat();
+  cekGateway();
+});
 </script>
 
 <template>
@@ -102,6 +122,38 @@ onMounted(muat);
     </div>
 
     <div v-if="error" class="error-box">{{ error }}</div>
+
+    <div class="card" style="margin-bottom: 14px; font-size: 13px">
+      <h3 style="margin-bottom: 6px">Metode OkeConnect</h3>
+      <div v-if="gwError" class="error-box">{{ gwError }}</div>
+      <div v-if="gw">
+        <p style="margin: 0 0 6px">
+          Saat ini:
+          <b v-if="gw.mode === 'http'">IP / H2H lewat VPS</b>
+          <b v-else>Jabber</b>
+          <span class="muted" v-if="gw.mode !== 'http'"> — isi <code>OKECONNECT_GATEWAY_URL</code> &amp; <code>OKECONNECT_GATEWAY_KEY</code> di Worker untuk pindah ke metode IP.</span>
+        </p>
+        <template v-if="gw.gatewayDiatur">
+          <p style="margin: 0 0 4px">
+            Gateway VPS <code>{{ gw.gatewayHost || "-" }}</code>:
+            <b :style="{ color: gw.sehat ? '#15803d' : '#b91c1c' }">{{ gw.sehat ? "terhubung" : "tidak terhubung" }}</b>
+          </p>
+          <p v-if="gw.ip" style="margin: 0 0 4px">
+            IP publik VPS: <code>{{ gw.ip }}</code> — daftarkan IP ini di dashboard OkeConnect (menu Transaksi via IP).
+          </p>
+          <p v-if="gw.error" style="margin: 0 0 4px; color: #b91c1c">{{ gw.error }}</p>
+        </template>
+        <p style="margin: 0 0 4px">
+          URL callback untuk dashboard OkeConnect:
+          <code>{{ apiBase }}/callback/okeconnect/&lt;OKECONNECT_CALLBACK_SECRET&gt;</code>
+          <span :style="{ color: gw.callbackDiatur ? '#15803d' : '#b91c1c' }"> ({{ gw.callbackDiatur ? "rahasia sudah diatur" : "rahasia belum diatur" }})</span>
+        </p>
+        <p class="muted" style="margin: 6px 0 0" v-if="gw.mode === 'http'">
+          Di mode IP, center Jabber OkeConnect di bawah hanya dipakai untuk tagihan pascabayar. Portalpulsa tetap memakai Jabber.
+        </p>
+      </div>
+      <button class="btn ghost" type="button" style="margin-top: 8px" :disabled="gwMemuat" @click="cekGateway">{{ gwMemuat ? "Mengecek…" : "Cek koneksi VPS" }}</button>
+    </div>
 
     <div v-if="terakhirPindah" class="card" style="margin-bottom: 14px; font-size: 13px">
       Terakhir pindah center: <b>{{ terakhirPindah.provider }}</b> dari <code>{{ terakhirPindah.dari }}</code> ke

@@ -89,7 +89,7 @@ async function submitCatat() {
   }
   saving.value = true;
   try {
-    await api.post("/api/debts", catatForm.value);
+    await api.postAman("/api/debts", catatForm.value);
     catatForm.value = { contact_id: "", type: "piutang", amount: 0, note: "" };
     mode.value = null;
     await load();
@@ -132,7 +132,7 @@ async function submitBayar() {
   saving.value = true;
   try {
     const f = bayarForm.value;
-    const r = await api.post("/api/debts/bayar", {
+    const r = await api.postAman("/api/debts/bayar", {
       contact_id: f.contact_id,
       amount: bayarUang.value,
       wallet_id: f.wallet_id,
@@ -173,7 +173,7 @@ async function submitTitip() {
   saving.value = true;
   try {
     const f = titipForm.value;
-    await api.post(f.aksi === "tarik" ? "/api/debts/tarik" : "/api/debts/titip", {
+    await api.postAman(f.aksi === "tarik" ? "/api/debts/tarik" : "/api/debts/titip", {
       contact_id: f.contact_id,
       amount: Number(f.amount),
       wallet_id: f.wallet_id,
@@ -204,7 +204,7 @@ async function submitPinjam() {
   saving.value = true;
   try {
     const f = pinjamForm.value;
-    await api.post("/api/debts/pinjamkan", {
+    await api.postAman("/api/debts/pinjamkan", {
       contact_id: f.contact_id,
       amount: Number(f.amount),
       wallet_id: f.wallet_id,

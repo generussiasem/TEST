@@ -4,6 +4,8 @@ import { sendJabberCommand, listenJabberMessages, setJabberReplyHook } from "./j
 import { sendTelegramMessage } from "./telegram.js";
 import { placePpobOrder, recordPpobSale, cekTagihan, detectPpobStatus, cocokkanBalasanCek, extractTokenCode, syncPpobPrices, getPengaturanTokenPln, setPengaturanTokenPln, getPengaturanHarga, setPengaturanHarga, normalisasiPengaturanHarga, normalisasiUrlKatalog, KATALOG_PAKET_URL_DEFAULT, pratinjauHargaStandar, terapkanHargaStandarSemua, tentukanHargaEditManual, getProviderConfig, finalizePpobOrder, checkDistributorBalance, cekSaldoOtomatisDepositPending, batalkanDepositOtomatis, getDompetDepositOkeconnect, setDompetDepositOkeconnect, parseTagihanListrikDetail, parsePortalpulsaDetail, assertCfgComplete, kirimDepositPortalpulsa, parseDepositSusulan, selesaikanDepositSusulan, tandaiDepositKadaluwarsa, formatBarisDeposit, kirimJabberDenganCadangan, getCenterJabber, setCenterJabber, tesCenterJabber, bacaPindahCenterTerakhir, bacaSemuaCenter, NO_REPLY_DETIK, BATAS_JUMLAH_CENTER } from "./ppob.js";
 import { hashPassword, verifyPassword, createToken, requireAuth, requireAdmin } from "./auth.js";
+import { modeOkeconnect, okeconnectTrx, normalisasiBalasanOke, statusGatewayOkeconnect } from "./okeconnect-http.js";
+import { DobelError, klaimTransaksi, klaimSekali, kunciMutasi, kunciTransaksiKas, jendelaTransaksi, LABEL_JENIS } from "./anti-dobel.js";
 import { getEmployeeByChatId, handleLinkCommand, sendMainMenu, handleAdminCallback, handleAdminSessionMessage } from "./bot-admin.js";
 import { hitungAsetBersih, catatSnapshotModalHarian } from "./modal.js";
 import { DebtError, bayarHutang, titipUang, tarikTitipan, pinjamkanUang, catatHutangManual, rencanaPakaiTitipan, stmtsPakaiTitipan, balikkanCatatanTertaut, debtEffect } from "./debt.js";
@@ -951,6 +953,7 @@ app.post("/api/transactions", async (c) => {
     cost_total: manualCostTotal, // khusus type='sale' tanpa items + cost_wallet_id: nominal pokok/modal
     paid_method = "tunai", // "tunai" (isi wallet_id) | "utang" (wajib contact_id, wallet_id diabaikan) | "titipan" (wajib contact_id; pakai saldo titipan pelanggan)
     sisa_method = "tunai", // khusus paid_method="titipan": cara bayar SISA kalau titipan kurang — "tunai" (isi wallet_id) | "utang"
+    konfirmasi_dobel, // true = pengguna sudah diperingatkan transaksi serupa baru tercatat & sengaja mencatat lagi
   } = await c.req.json();
 
   if ((paid_method === "utang" || paid_method === "titipan") && !contact_id) {
@@ -979,6 +982,16 @@ app.post("/api/transactions", async (c) => {
       return c.json({ ok: false, error: err.message }, 400);
     }
 
+    // Pelindung dobel: mutasi identik (akun asal, tujuan, nominal) dlm 10 menit ditolak
+    // kecuali dikonfirmasi. Dilepas lagi kalau penulisan di bawah gagal.
+    const k = await klaimKas(c, {
+      kunci: kunciMutasi(wallet_id, to_wallet_id, mutasiTotal),
+      ringkasan: `mutasi antar akun Rp${Number(mutasiTotal).toLocaleString("id-ID")} (akun #${wallet_id} → #${to_wallet_id})`,
+      menit: jendelaTransaksi("mutation"),
+      konfirmasi: !!konfirmasi_dobel,
+    });
+    if (k.tolak) return k.tolak;
+    try {
     const shift = employee
       ? await c.env.DB.prepare("SELECT id FROM shifts WHERE employee_id = ? AND status = 'open'")
           .bind(employee.employeeId)
@@ -1006,6 +1019,10 @@ app.post("/api/transactions", async (c) => {
     await c.env.DB.prepare("UPDATE wallets SET balance = balance + ? WHERE id = ?").bind(mutasiTotal, to_wallet_id).run();
 
     return c.json({ ok: true, transactionId, total: mutasiTotal, costTotal: 0 });
+    } catch (err) {
+      await k.klaim.batal();
+      throw err;
+    }
   }
 
   let total = 0;
@@ -1101,6 +1118,16 @@ app.post("/api/transactions", async (c) => {
     }
   }
 
+  // Pelindung dobel: transaksi identik (jenis, dompet, kontak, nominal, isi keranjang)
+  // dlm jendela waktu pendek ditolak kecuali dikonfirmasi. Dilepas kalau penulisan gagal.
+  const kGen = await klaimKas(c, {
+    kunci: kunciTransaksiKas({ type, walletId: effectiveWalletId, costWalletId: type === "sale" ? cost_wallet_id : null, contactId: contact_id, paidMethod: paid_method, total, items: resolvedItems.map((r) => ({ product_id: r.product.id, qty: r.qty })) }),
+    ringkasan: `${LABEL_JENIS[type] || type} Rp${Number(total).toLocaleString("id-ID")}${resolvedItems.length ? ` (${resolvedItems.length} jenis barang)` : ""}`,
+    menit: jendelaTransaksi(type),
+    konfirmasi: !!konfirmasi_dobel,
+  });
+  if (kGen.tolak) return kGen.tolak;
+  try {
   const insertResult = await c.env.DB.prepare(
     `INSERT INTO transactions (type, category, wallet_id, cost_wallet_id, amount, cost_total, note, contact_id, employee_id, shift_id, deposit_used)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
@@ -1187,6 +1214,10 @@ app.post("/api/transactions", async (c) => {
   }
 
   return c.json({ ok: true, transactionId, total, costTotal, depositUsed, piutang: piutangBaru });
+  } catch (err) {
+    await kGen.klaim.batal();
+    throw err;
+  }
 });
 
 // Edit transaksi (cuma field ringan: kategori, catatan, kontak — TIDAK mengubah
@@ -1401,6 +1432,10 @@ async function jalankanHutang(c, fn) {
     const result = await fn();
     return c.json({ ok: true, ...result });
   } catch (err) {
+    if (err instanceof DobelError) {
+      // 409 + code DUPLIKAT: klien menampilkan peringatan & boleh kirim ulang dgn konfirmasi_dobel:true
+      return c.json({ ok: false, error: err.message, code: "DUPLIKAT" }, 409);
+    }
     if (err instanceof DebtError) {
       return c.json({ ok: false, error: err.message, code: err.code || undefined }, 400);
     }
@@ -1408,12 +1443,23 @@ async function jalankanHutang(c, fn) {
   }
 }
 
+// Klaim pelindung dobel utk /api/transactions: kembalikan { klaim } kalau lolos,
+// atau { tolak: Response } (409 DUPLIKAT) kalau transaksi identik baru saja tercatat.
+async function klaimKas(c, opsi) {
+  try {
+    return { klaim: await klaimTransaksi(c.env, opsi) };
+  } catch (err) {
+    if (err instanceof DobelError) return { tolak: c.json({ ok: false, error: err.message, code: "DUPLIKAT" }, 409) };
+    throw err;
+  }
+}
+
 // Catat piutang/utang MANUAL (tanpa uang bergerak). Pembayaran hutang TIDAK
 // lewat sini lagi — pakai /api/debts/bayar supaya dompetnya ikut tercatat.
 app.post("/api/debts", async (c) => {
-  const { contact_id, type, amount, note } = await c.req.json();
+  const { contact_id, type, amount, note, konfirmasi_dobel } = await c.req.json();
   return jalankanHutang(c, async () => {
-    await catatHutangManual(c.env, { contactId: contact_id, type, amount, note });
+    await catatHutangManual(c.env, { contactId: contact_id, type, amount, note, konfirmasiDobel: konfirmasi_dobel });
     return {};
   });
 });
@@ -1423,7 +1469,7 @@ app.post("/api/debts", async (c) => {
 // atau "titipkan" — server tidak pernah memilihkan.
 app.post("/api/debts/bayar", async (c) => {
   const employee = c.get("employee");
-  const { contact_id, amount, wallet_id, kelebihan, note } = await c.req.json();
+  const { contact_id, amount, wallet_id, kelebihan, note, konfirmasi_dobel } = await c.req.json();
   return jalankanHutang(c, async () => {
     const r = await bayarHutang(c.env, {
       contactId: contact_id,
@@ -1431,6 +1477,7 @@ app.post("/api/debts/bayar", async (c) => {
       walletId: wallet_id,
       kelebihan,
       note,
+      konfirmasiDobel: konfirmasi_dobel,
       employeeId: employee ? employee.employeeId : null,
     });
     return r;
@@ -1440,18 +1487,18 @@ app.post("/api/debts/bayar", async (c) => {
 // Pelanggan menitipkan uang (tanpa hutang).
 app.post("/api/debts/titip", async (c) => {
   const employee = c.get("employee");
-  const { contact_id, amount, wallet_id, note } = await c.req.json();
+  const { contact_id, amount, wallet_id, note, konfirmasi_dobel } = await c.req.json();
   return jalankanHutang(c, () =>
-    titipUang(c.env, { contactId: contact_id, amount, walletId: wallet_id, note, employeeId: employee ? employee.employeeId : null })
+    titipUang(c.env, { contactId: contact_id, amount, walletId: wallet_id, note, konfirmasiDobel: konfirmasi_dobel, employeeId: employee ? employee.employeeId : null })
   );
 });
 
 // Pelanggan mengambil titipannya kembali sebagai uang tunai.
 app.post("/api/debts/tarik", async (c) => {
   const employee = c.get("employee");
-  const { contact_id, amount, wallet_id, note } = await c.req.json();
+  const { contact_id, amount, wallet_id, note, konfirmasi_dobel } = await c.req.json();
   return jalankanHutang(c, () =>
-    tarikTitipan(c.env, { contactId: contact_id, amount, walletId: wallet_id, note, employeeId: employee ? employee.employeeId : null })
+    tarikTitipan(c.env, { contactId: contact_id, amount, walletId: wallet_id, note, konfirmasiDobel: konfirmasi_dobel, employeeId: employee ? employee.employeeId : null })
   );
 });
 
@@ -1463,9 +1510,9 @@ app.post("/api/debts/tarik", async (c) => {
 // dicatat, bukan pinjaman tunai).
 app.post("/api/debts/pinjamkan", async (c) => {
   const employee = c.get("employee");
-  const { contact_id, amount, wallet_id, note } = await c.req.json();
+  const { contact_id, amount, wallet_id, note, konfirmasi_dobel } = await c.req.json();
   return jalankanHutang(c, () =>
-    pinjamkanUang(c.env, { contactId: contact_id, amount, walletId: wallet_id, note, employeeId: employee ? employee.employeeId : null })
+    pinjamkanUang(c.env, { contactId: contact_id, amount, walletId: wallet_id, note, konfirmasiDobel: konfirmasi_dobel, employeeId: employee ? employee.employeeId : null })
   );
 });
 
@@ -2045,6 +2092,27 @@ app.post("/telegram/webhook", async (c) => {
   if (secret !== c.env.TELEGRAM_SECRET) return c.text("forbidden", 403);
 
   const update = await c.req.json();
+
+  // Anti-dobel: Telegram mengirim ULANG update yang sama kalau webhook lambat/error.
+  // Satu update_id hanya boleh diproses sekali (klaim dilepas kalau pemrosesan error,
+  // supaya kiriman ulang Telegram yang sah tetap bisa diproses).
+  if (update.update_id != null) {
+    const klaim = await klaimSekali(c.env, `tg:update:${update.update_id}`);
+    if (!klaim.pertama) {
+      console.log("[anti-dobel] update Telegram dobel diabaikan:", update.update_id);
+      return c.text("ok");
+    }
+    try {
+      return await prosesUpdateTelegram(c, update);
+    } catch (err) {
+      await klaim.batal();
+      throw err;
+    }
+  }
+  return prosesUpdateTelegram(c, update);
+});
+
+async function prosesUpdateTelegram(c, update) {
   const env = c.env;
 
   // Tombol menu bot admin/kasir (Hutang Piutang, Konfirmasi Harga PPOB, dst)
@@ -2190,7 +2258,7 @@ app.post("/telegram/webhook", async (c) => {
     "Perintah: /beli KODE NOMOR, /cari kata-kunci, /cek REF_ID, /saldo"
   );
   return c.text("ok");
-});
+}
 
 // ---------------------------------------------------------------------------
 // CRON — cek ulang order yang masih "pending" lebih dari beberapa menit
@@ -2222,12 +2290,20 @@ async function recheckOrder(env, order, { autoRecord } = {}) {
   // Balasan diterima kalau memuat ref order ATAU nomor tujuan (format "CEK.NOMOR"
   // belum tentu membalas dengan ref). Kalau template memuat {ref}, cukup ref.
   const expectTokens = template.includes("{ref}") ? [order.ref_id] : [order.ref_id, order.target].filter(Boolean);
-  const rawReply = await kirimJabberDenganCadangan(env, cfg, {
-    body,
-    expectTokens,
-    refSeparator: cfg.separator,
-    acceptAnyFromTarget: order.provider === "portalpulsa",
-  });
+  // Order OkeConnect yang dikirim lewat jalur IP (request_body berawalan "H2H ") dicek lewat
+  // H2H juga (check=1). Order lama (Jabber) tetap dicek lewat Jabber, kecuali Jabber OkeConnect
+  // sudah tidak dikonfigurasi sama sekali.
+  const viaHttp =
+    order.provider === "okeconnect" &&
+    (String(order.request_body || "").startsWith("H2H ") || (modeOkeconnect(env) === "http" && !env.JABBER_JID));
+  const rawReply = viaHttp
+    ? await okeconnectTrx(env, { product: order.product_code, dest: order.target, refId: order.ref_id, cek: true })
+    : await kirimJabberDenganCadangan(env, cfg, {
+        body,
+        expectTokens,
+        refSeparator: cfg.separator,
+        acceptAnyFromTarget: order.provider === "portalpulsa",
+      });
 
   // Balasan "CEK.NOMOR"/"STATUS NoHp" berisi daftar transaksi ke nomor itu
   // (tanpa ref order). Order dicocokkan lewat ref (kalau ada, khusus
@@ -2509,6 +2585,43 @@ function relayMenangani(status, targetJid) {
   const jid = String(targetJid || "").split("/")[0].toLowerCase();
   return !!jid && status.online && Array.isArray(status.targets) && status.targets.includes(jid);
 }
+
+// ---------------------------------------------------------------------------
+// CALLBACK OKECONNECT (metode IP). Di dashboard OkeConnect isi URL callback:
+//   https://<worker-anda>/callback/okeconnect/<OKECONNECT_CALLBACK_SECRET>
+// OkeConnect lalu memanggil (GET) "<url>?refid=...&message=..." begitu transaksi SUKSES/GAGAL.
+// Pesannya berformat sama dengan balasan Jabber, jadi diproses lewat jalur yang sama dengan
+// Relay Jabber (prosesPesanJabber). Rahasia ada di PATH (bukan query) karena OkeConnect
+// menambahkan "?refid=..." sendiri di belakang URL.
+// ---------------------------------------------------------------------------
+async function tanganiCallbackOkeconnect(c) {
+  const env = c.env;
+  if (!env.OKECONNECT_CALLBACK_SECRET) return c.text("OKECONNECT_CALLBACK_SECRET belum diatur di Worker", 503);
+  if (!samaAmanString(c.req.param("secret") || "", env.OKECONNECT_CALLBACK_SECRET)) return c.text("forbidden", 403);
+
+  const refid = String(c.req.query("refid") || "").slice(0, 40);
+  const text = normalisasiBalasanOke(String(c.req.query("message") || "").slice(0, 4000));
+  if (!text) return c.text("OK");
+
+  // Provider bisa mengirim callback yang sama berulang — proses sekali saja.
+  const klaim = await klaimSekali(env, `okecb:${refid}:${text.length}:${text.slice(-80)}`, 60);
+  if (!klaim.pertama) return c.text("OK");
+  try {
+    await teruskanJabberKeTelegram(env, { from: "OkeConnect (IP)", text, isError: false, sumber: "callback" }).catch(() => {});
+    const updated = await prosesPesanJabber(env, text);
+    console.log("[callback-okeconnect] diproses:", JSON.stringify({ refid, updated }));
+    return c.text("OK");
+  } catch (err) {
+    await klaim.batal(); // supaya kiriman ulang dari OkeConnect bisa diproses
+    console.error("[callback-okeconnect] gagal:", err?.message || err);
+    return c.text("error", 500);
+  }
+}
+app.get("/callback/okeconnect/:secret", tanganiCallbackOkeconnect);
+app.post("/callback/okeconnect/:secret", tanganiCallbackOkeconnect);
+
+// Status metode OkeConnect + kesehatan gateway VPS + IP publik VPS (untuk didaftarkan ke OkeConnect).
+app.get("/api/okeconnect-gateway", requireAdmin, async (c) => c.json(await statusGatewayOkeconnect(c.env)));
 
 // Status Relay untuk lencana di halaman PPOB (perlu login biasa).
 app.get("/api/relay/status", async (c) => {

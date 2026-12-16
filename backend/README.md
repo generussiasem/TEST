@@ -302,3 +302,27 @@ dipantulkan server, perintah yang sama dikirim ke Center 2, dst. Daftar disimpan
 (kunci `jabber_centers`) — tidak perlu migrasi baru. Bila daftar kosong, dipakai `JABBER_TARGET` /
 `PORTALPULSA_TARGET` seperti sebelumnya. Deposit portalpulsa tidak ikut cadangan.
 Endpoint: `GET/PUT /api/jabber-centers`, `POST /api/jabber-centers/tes` (cek saldo ke satu center).
+
+## Anti-dobel (pencatatan ganda)
+
+`src/anti-dobel.js` mencegah transaksi tercatat dua kali (mis. pembayaran hutang di Telegram dicatat ulang karena
+dikira belum masuk). Berlaku untuk web, Mini App, dan bot Telegram sekaligus:
+
+- Transaksi identik (jenis + kontak/dompet + nominal [+ isi keranjang]) dalam jendela waktu ditolak dengan
+  `409 {code:"DUPLIKAT"}` kecuali dikirim `konfirmasi_dobel:true` (Mini App: `konfirmasiDobel`). Jendela:
+  penjualan 1 menit, hutang/titipan/pinjaman 30 menit, mutasi/pengeluaran/modal 10 menit.
+- Klaim atomik di tabel `anti_dobel` — dua tap bersamaan hanya satu yang lolos; klaim dilepas bila penulisan gagal.
+- Update Telegram dengan `update_id` yang sama (dikirim ulang Telegram) hanya diproses sekali.
+- Konfirmasi order PPOB (`finalizePpobOrder`) atomik terhadap permintaan ganda.
+- Migrasi: `migrations/2026-12-07-add-anti-dobel.sql` (opsional — tabel dibuat otomatis kalau belum ada).
+
+## OkeConnect via IP (H2H) + gateway VPS
+
+OkeConnect kini bisa dipakai lewat metode **Transaksi via IP**: Worker memanggil gateway di VPS (`../vps-gateway/`),
+gateway menembak `h2h.okeconnect.com` dari IP tetap VPS. Aktif otomatis bila `OKECONNECT_GATEWAY_URL` terisi
+(`OKECONNECT_MODE=jabber` memaksa kembali ke Jabber). Kode: `src/okeconnect-http.js`.
+
+* Order prabayar, cek saldo, dan cek ulang status (`check=1`) lewat H2H; hasil akhir lewat callback
+  `GET /callback/okeconnect/<OKECONNECT_CALLBACK_SECRET>?refid=&message=`.
+* refID dikirim sebagai angka (`TX1733…` → `1733…`), dan `R#1733…` pada balasan dikembalikan ke `R#TX1733…`.
+* Pascabayar OkeConnect & portalpulsa tetap Jabber. Panduan pasang: `../vps-gateway/README.md`.

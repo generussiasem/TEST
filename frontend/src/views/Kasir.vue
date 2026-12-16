@@ -130,7 +130,7 @@ async function checkout() {
       date: new Date().toLocaleString("id-ID"),
     };
     const bayarSisaTunai = paidMethod.value === "titipan" && titipanSisa.value > 0 && sisaMethod.value === "tunai";
-    await api.post("/api/transactions", {
+    await api.postAman("/api/transactions", {
       type: "sale",
       category: "Penjualan Warung",
       wallet_id: paidMethod.value === "tunai" || bayarSisaTunai ? walletId.value : null,

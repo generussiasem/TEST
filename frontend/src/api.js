@@ -30,14 +30,31 @@ async function request(path, { method = "GET", body, auth: needsAuth = true } = 
   }
 
   if (!res.ok) {
-    throw new Error(data?.error || `Gagal memproses permintaan (${res.status})`);
+    const e = new Error(data?.error || `Gagal memproses permintaan (${res.status})`);
+    e.code = data?.code; // mis. DUPLIKAT, KELEBIHAN
+    throw e;
   }
   return data;
+}
+
+// POST untuk PENCATATAN UANG (transaksi kas, hutang, mutasi) dengan pelindung dobel:
+// kalau server bilang transaksi identik baru saja tercatat (409 DUPLIKAT), tanya dulu —
+// hanya kalau pengguna memilih "tetap catat" permintaan dikirim ulang dengan konfirmasi_dobel.
+async function postAman(path, body) {
+  try {
+    return await request(path, { method: "POST", body });
+  } catch (err) {
+    if (err.code === "DUPLIKAT" && window.confirm(`${err.message}\n\nKalau ini memang transaksi yang berbeda, pilih OK untuk tetap mencatat. Kalau ragu, pilih Batal dan cek riwayatnya dulu.`)) {
+      return request(path, { method: "POST", body: { ...body, konfirmasi_dobel: true } });
+    }
+    throw err;
+  }
 }
 
 export const api = {
   get: (path) => request(path),
   post: (path, body, opts = {}) => request(path, { method: "POST", body, ...opts }),
+  postAman,
   put: (path, body) => request(path, { method: "PUT", body }),
   delete: (path) => request(path, { method: "DELETE" }),
 };

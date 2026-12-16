@@ -86,8 +86,31 @@ async function api(path, opts) {
   opts.headers = Object.assign({ "Content-Type": "application/json", "X-Telegram-Init-Data": INIT_DATA }, opts.headers || {});
   const res = await fetch("/api/miniapp" + path, opts);
   const data = await res.json().catch(() => ({}));
-  if (!res.ok || data.ok === false) throw new Error(data.error || ("Gagal (" + res.status + ")"));
+  if (!res.ok || data.ok === false) {
+    const e = new Error(data.error || ("Gagal (" + res.status + ")"));
+    e.code = data.code; // mis. DUPLIKAT (transaksi serupa baru tercatat)
+    throw e;
+  }
   return data;
+}
+// Tanya ya/tidak lewat dialog Telegram (fallback confirm biasa).
+function tanyaYa(pesan) {
+  return new Promise(function (resolve) {
+    if (tg && tg.showConfirm) tg.showConfirm(pesan, function (ya) { resolve(!!ya); });
+    else resolve(window.confirm(pesan));
+  });
+}
+// Kirim POST pencatatan uang. Kalau server bilang kemungkinan DOBEL, tanya dulu dan
+// kirim ulang dengan konfirmasiDobel hanya jika pengguna memilih tetap mencatat.
+async function postAman(path, body) {
+  try {
+    return await api(path, { method: "POST", body: JSON.stringify(body) });
+  } catch (err) {
+    if (err.code === "DUPLIKAT" && (await tanyaYa(err.message + " Tetap catat lagi?"))) {
+      return api(path, { method: "POST", body: JSON.stringify(Object.assign({}, body, { konfirmasiDobel: true })) });
+    }
+    throw err;
+  }
 }
 // Waktu database = UTC tanpa zona ("YYYY-MM-DD HH:MM:SS"); tampilkan dalam WIB.
 function parseWaktuDb(s) {
@@ -312,7 +335,7 @@ async function showDebtForm(contact, type) {
     if (needsWallet && !walletId) { msgEl.innerHTML = '<div class="error">Pilih dompet dulu</div>'; return; }
     if (lebih > 0 && !kelebihan) { msgEl.innerHTML = '<div class="error">Pilih dulu: kembalikan tunai atau titipkan</div>'; return; }
     try {
-      await api("/debts", { method: "POST", body: JSON.stringify({ contactId: contact.id, type, amount, note, walletId, kelebihan }) });
+      await postAman("/debts", { contactId: contact.id, type, amount, note, walletId, kelebihan });
       haptic("ok");
       showContactDetail(contact.id);
     } catch (err) {
@@ -661,7 +684,7 @@ async function loadMutasiForm() {
     if (!amount || amount <= 0) { msgEl.innerHTML = '<div class="error">Isi nominal mutasi dulu</div>'; return; }
     msgEl.innerHTML = '<div class="spinner">Menyimpan...</div>';
     try {
-      const result = await api("/mutasi", { method: "POST", body: JSON.stringify({ walletId, toWalletId, amount, note }) });
+      const result = await postAman("/mutasi", { walletId, toWalletId, amount, note });
       haptic("ok");
       msgEl.innerHTML = '<div class="success">Berhasil pindahkan ' + rupiah(result.amount) + ' dari ' + esc(result.fromWallet) + ' ke ' + esc(result.toWallet) + '.</div>';
       document.getElementById("mutAmount").value = "";

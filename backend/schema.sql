@@ -210,3 +210,12 @@ CREATE TABLE IF NOT EXISTS modal_snapshots (
   created_at TEXT DEFAULT (datetime('now'))
 );
 
+
+-- Pelindung pencatatan dobel (lihat src/anti-dobel.js). Baris kedaluwarsa dibersihkan otomatis.
+CREATE TABLE IF NOT EXISTS anti_dobel (
+  kunci TEXT PRIMARY KEY,
+  ringkasan TEXT,
+  dibuat TEXT NOT NULL DEFAULT (datetime('now')),
+  kedaluwarsa TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_anti_dobel_kedaluwarsa ON anti_dobel(kedaluwarsa);

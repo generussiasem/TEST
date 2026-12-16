@@ -25,6 +25,8 @@
 // ikut benar. Transaksi tipe ini BUKAN penjualan: tidak masuk omzet/laba.
 // ---------------------------------------------------------------------------
 
+import { denganPerlindungan, kunciHutang, JENDELA_MENIT } from "./anti-dobel.js";
+
 export class DebtError extends Error {}
 
 export const DEBT_TYPES = ["utang", "piutang", "cicilan", "titip", "pakai_titip", "tarik_titip"];
@@ -86,7 +88,7 @@ async function getPayWallet(env, walletId) {
  * Kalau ada kelebihan tapi `kelebihan` kosong, dilempar DebtError (kode
  * KELEBIHAN) — sengaja tidak pernah otomatis memilihkan.
  */
-export async function bayarHutang(env, { contactId, amount, walletId, kelebihan, note, employeeId }) {
+async function bayarHutangTanpaGuard(env, { contactId, amount, walletId, kelebihan, note, employeeId }) {
   const uang = toInt(amount);
   if (!contactId) throw new DebtError("Pilih kontak dulu.");
   if (uang <= 0) throw new DebtError("Nominal harus lebih dari 0.");
@@ -195,7 +197,7 @@ export async function bayarHutang(env, { contactId, amount, walletId, kelebihan,
  * ini beneran memotong saldo dompet, karena uangnya memang benar-benar
  * dikeluarkan (bukan cuma catatan admin tanpa uang bergerak).
  */
-export async function pinjamkanUang(env, { contactId, amount, walletId, note, employeeId }) {
+async function pinjamkanUangTanpaGuard(env, { contactId, amount, walletId, note, employeeId }) {
   const uang = toInt(amount);
   if (!contactId) throw new DebtError("Pilih kontak dulu.");
   if (uang <= 0) throw new DebtError("Nominal harus lebih dari 0.");
@@ -229,7 +231,7 @@ export async function pinjamkanUang(env, { contactId, amount, walletId, note, em
 }
 
 /** Pelanggan menitipkan uang tanpa ada hutang (mis. titip untuk belanja nanti). */
-export async function titipUang(env, { contactId, amount, walletId, note, employeeId }) {
+async function titipUangTanpaGuard(env, { contactId, amount, walletId, note, employeeId }) {
   const uang = toInt(amount);
   if (uang <= 0) throw new DebtError("Nominal harus lebih dari 0.");
   const contact = await env.DB.prepare("SELECT * FROM contacts WHERE id = ?").bind(contactId).first();
@@ -257,7 +259,7 @@ export async function titipUang(env, { contactId, amount, walletId, note, employ
 }
 
 /** Pelanggan mengambil titipannya kembali dalam bentuk tunai. */
-export async function tarikTitipan(env, { contactId, amount, walletId, note, employeeId }) {
+async function tarikTitipanTanpaGuard(env, { contactId, amount, walletId, note, employeeId }) {
   const uang = toInt(amount);
   if (uang <= 0) throw new DebtError("Nominal harus lebih dari 0.");
   const contact = await env.DB.prepare("SELECT * FROM contacts WHERE id = ?").bind(contactId).first();
@@ -294,7 +296,7 @@ export async function tarikTitipan(env, { contactId, amount, walletId, note, emp
  * dst. TIDAK boleh lewat sini — pakai bayarHutang/titipUang/tarikTitipan
  * supaya dompet ikut tercatat.
  */
-export async function catatHutangManual(env, { contactId, type, amount, note }) {
+async function catatHutangManualTanpaGuard(env, { contactId, type, amount, note }) {
   const jumlah = toInt(amount);
   if (!contactId || jumlah <= 0) throw new DebtError("contactId dan amount (angka > 0) wajib diisi.");
   if (type !== "utang" && type !== "piutang") {
@@ -311,6 +313,67 @@ export async function catatHutangManual(env, { contactId, type, amount, note }) 
     env.DB.prepare("UPDATE contacts SET total_debt = total_debt + ? WHERE id = ?").bind(eff.debt, contactId),
   ]);
   return env.DB.prepare("SELECT * FROM contacts WHERE id = ?").bind(contactId).first();
+}
+
+// ---------------------------------------------------------------------------
+// PELINDUNG DOBEL (lihat anti-dobel.js). Fungsi publik di bawah membungkus
+// versi "TanpaGuard" di atas: pencatatan identik (jenis + kontak + nominal) dalam
+// 30 menit ditolak dengan DobelError kecuali pemanggil mengirim konfirmasiDobel:true
+// (pengguna sudah diberi tahu & sengaja mencatat lagi). Klaim otomatis dilepas
+// kalau penulisan gagal, jadi error validasi (mis. KELEBIHAN) tidak "menghabiskan" klaim.
+// ---------------------------------------------------------------------------
+async function infoKontak(env, id) {
+  try {
+    const r = await env.DB.prepare("SELECT name, type FROM contacts WHERE id = ?").bind(id).first();
+    return { nama: r?.name || `kontak #${id}`, supplier: r?.type === "supplier" };
+  } catch (_) {
+    return { nama: `kontak #${id}`, supplier: false };
+  }
+}
+
+async function jagaHutang(env, args, jenis, labelFn, fn) {
+  const { contactId, amount, konfirmasiDobel } = args;
+  // Input tidak valid: biarkan fungsi asli melempar pesan validasinya seperti biasa.
+  if (!contactId || toInt(amount) <= 0) return fn();
+  const k = await infoKontak(env, contactId);
+  return denganPerlindungan(
+    env,
+    {
+      kunci: kunciHutang(jenis, contactId, amount),
+      ringkasan: labelFn(k, toInt(amount)),
+      menit: JENDELA_MENIT.hutang,
+      konfirmasi: !!konfirmasiDobel,
+    },
+    fn
+  );
+}
+
+export function bayarHutang(env, args) {
+  return jagaHutang(
+    env,
+    args,
+    "bayar",
+    (k, n) => (k.supplier ? `pembayaran utang ke ${k.nama} ${rp(n)}` : `pembayaran hutang ${rp(n)} dari ${k.nama}`),
+    () => bayarHutangTanpaGuard(env, args)
+  );
+}
+export function pinjamkanUang(env, args) {
+  return jagaHutang(env, args, "pinjam", (k, n) => `pinjaman uang ${rp(n)} ke ${k.nama}`, () => pinjamkanUangTanpaGuard(env, args));
+}
+export function titipUang(env, args) {
+  return jagaHutang(env, args, "titip", (k, n) => `titipan ${rp(n)} dari ${k.nama}`, () => titipUangTanpaGuard(env, args));
+}
+export function tarikTitipan(env, args) {
+  return jagaHutang(env, args, "tarik", (k, n) => `pengambilan titipan ${rp(n)} oleh ${k.nama}`, () => tarikTitipanTanpaGuard(env, args));
+}
+export function catatHutangManual(env, args) {
+  return jagaHutang(
+    env,
+    args,
+    `manual-${args.type}`,
+    (k, n) => `catatan ${args.type === "utang" ? "utang" : "piutang"} manual ${rp(n)} untuk ${k.nama}`,
+    () => catatHutangManualTanpaGuard(env, args)
+  );
 }
 
 /**

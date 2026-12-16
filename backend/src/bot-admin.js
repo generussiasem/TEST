@@ -1,6 +1,7 @@
 import { sendTelegramMessage, editTelegramMessage, answerCallbackQuery } from "./telegram.js";
 import { finalizePpobOrder, placePpobOrder, usesDynamicCost, parseTagihanListrikDetail, parsePortalpulsaDetail, kirimDepositPortalpulsa, checkDistributorBalance, batalkanDepositOtomatis } from "./ppob.js";
 import { bayarHutang } from "./debt.js";
+import { DobelError, klaimTransaksi, kunciMutasi, jendelaTransaksi } from "./anti-dobel.js";
 
 // ---------------------------------------------------------------------------
 // BOT ADMIN/KASIR — menu Telegram bergaya "tombol" (bukan cuma command teks)
@@ -66,6 +67,32 @@ async function getSession(env, chatId) {
 
 async function clearSession(env, chatId) {
   await env.DB.prepare("DELETE FROM bot_sessions WHERE chat_id = ?").bind(String(chatId)).run();
+}
+
+// Ambil data sesi LALU hapus sesinya secara atomik: hanya SATU pemanggil yang berhasil
+// (dua tap tombol bersamaan tidak bisa sama-sama lolos). null = sesi tidak ada/sudah diambil.
+async function ambilSesiSatuKali(env, chatId, state) {
+  const s = await getSession(env, chatId);
+  if (!s || s.state !== state) return null;
+  const r = await env.DB.prepare("DELETE FROM bot_sessions WHERE chat_id = ? AND state = ?").bind(String(chatId), state).run();
+  return r.meta?.changes ? s.data : null;
+}
+
+// Pelindung dobel (anti-dobel.js): transaksi identik baru saja tercatat -> jangan catat
+// lagi diam-diam. Simpan niat di sesi, tanya pengguna; "Tetap catat" menjalankannya
+// ulang dengan konfirmasiDobel (callback dbl:ok), "Batal" menghapus sesi.
+async function tanyaDobel(env, chatId, err, data) {
+  await setSession(env, chatId, "awaiting_dobel", data);
+  const pesan = String(err.message).replace(/[_*`\[\]]/g, "");
+  return {
+    text: `⚠️ ${pesan}\n\nKalau ini memang transaksi BERBEDA, tekan *Tetap catat*. Kalau ragu, batalkan dan cek riwayatnya dulu.`,
+    reply_markup: {
+      inline_keyboard: [
+        [{ text: "✅ Tetap catat", callback_data: "dbl:ok" }],
+        [{ text: "❌ Batal — jangan catat lagi", callback_data: "m:main" }],
+      ],
+    },
+  };
 }
 
 // Kode dibuat dari web (halaman Karyawan, tombol "Hubungkan Bot Telegram"),
@@ -494,15 +521,22 @@ async function lanjutKonfirmasiPpob(env, chatId, { refId, sellPrice, employeeId 
 }
 
 // Eksekusi akhir pembayaran hutang dari bot (logika sama dengan web/mini app: debt.js).
-async function selesaikanBayarHutang(env, chatId, employee, { contactId, nominal, walletId, kelebihan }) {
-  const r = await bayarHutang(env, {
-    contactId,
-    amount: nominal,
-    walletId,
-    kelebihan,
-    note: "Dicatat via bot Telegram",
-    employeeId: employee.id,
-  });
+async function selesaikanBayarHutang(env, chatId, employee, { contactId, nominal, walletId, kelebihan, konfirmasiDobel = false }) {
+  let r;
+  try {
+    r = await bayarHutang(env, {
+      contactId,
+      amount: nominal,
+      walletId,
+      kelebihan,
+      note: "Dicatat via bot Telegram",
+      employeeId: employee.id,
+      konfirmasiDobel,
+    });
+  } catch (err) {
+    if (err instanceof DobelError) return tanyaDobel(env, chatId, err, { aksi: "bayar_hutang", contactId, nominal, walletId, kelebihan });
+    throw err;
+  }
   await clearSession(env, chatId);
   const wallet = await env.DB.prepare("SELECT name FROM wallets WHERE id = ?").bind(walletId).first();
   let text = `✅ Pembayaran ${rupiah(nominal)} dari *${r.contact?.name}* dicatat ke *${wallet?.name || "dompet"}*.`;
@@ -571,7 +605,7 @@ async function renderMutasiWalletPicker(env, { purpose, excludeId, callbackPrefi
 // Eksekusi akhir mutasi: kurangi saldo akun asal, tambah saldo akun tujuan,
 // catat satu baris di transactions (type='mutation') supaya tampil juga di
 // halaman Mutasi Akun & Laporan web.
-async function eksekusiMutasi(env, chatId, employee, { fromWalletId, toWalletId, nominal }) {
+async function eksekusiMutasi(env, chatId, employee, { fromWalletId, toWalletId, nominal, konfirmasiDobel = false }) {
   const wallet = await env.DB.prepare("SELECT * FROM wallets WHERE id = ?").bind(fromWalletId).first();
   if (!wallet) throw new Error("Akun asal tidak ditemukan");
   if (wallet.balance < nominal) {
@@ -580,18 +614,36 @@ async function eksekusiMutasi(env, chatId, employee, { fromWalletId, toWalletId,
   const toWallet = await env.DB.prepare("SELECT * FROM wallets WHERE id = ?").bind(toWalletId).first();
   if (!toWallet) throw new Error("Akun tujuan tidak ditemukan");
 
-  const shift = await env.DB.prepare("SELECT id FROM shifts WHERE employee_id = ? AND status = 'open'")
-    .bind(employee.id)
-    .first();
+  // Pelindung dobel (kunci SAMA dengan web & Mini App, jadi tercegat lintas kanal).
+  let klaim;
+  try {
+    klaim = await klaimTransaksi(env, {
+      kunci: kunciMutasi(fromWalletId, toWalletId, nominal),
+      ringkasan: `mutasi antar akun ${rupiah(nominal)} (${wallet.name} → ${toWallet.name})`,
+      menit: jendelaTransaksi("mutation"),
+      konfirmasi: konfirmasiDobel,
+    });
+  } catch (err) {
+    if (err instanceof DobelError) return tanyaDobel(env, chatId, err, { aksi: "mutasi", fromWalletId, toWalletId, nominal });
+    throw err;
+  }
+  try {
+    const shift = await env.DB.prepare("SELECT id FROM shifts WHERE employee_id = ? AND status = 'open'")
+      .bind(employee.id)
+      .first();
 
-  await env.DB.prepare(
-    `INSERT INTO transactions (type, wallet_id, to_wallet_id, amount, cost_total, note, employee_id, shift_id)
-     VALUES ('mutation', ?, ?, ?, 0, ?, ?, ?)`
-  )
-    .bind(fromWalletId, toWalletId, nominal, "Dicatat via bot Telegram", employee.id, shift ? shift.id : null)
-    .run();
-  await env.DB.prepare("UPDATE wallets SET balance = balance - ? WHERE id = ?").bind(nominal, fromWalletId).run();
-  await env.DB.prepare("UPDATE wallets SET balance = balance + ? WHERE id = ?").bind(nominal, toWalletId).run();
+    await env.DB.prepare(
+      `INSERT INTO transactions (type, wallet_id, to_wallet_id, amount, cost_total, note, employee_id, shift_id)
+       VALUES ('mutation', ?, ?, ?, 0, ?, ?, ?)`
+    )
+      .bind(fromWalletId, toWalletId, nominal, "Dicatat via bot Telegram", employee.id, shift ? shift.id : null)
+      .run();
+    await env.DB.prepare("UPDATE wallets SET balance = balance - ? WHERE id = ?").bind(nominal, fromWalletId).run();
+    await env.DB.prepare("UPDATE wallets SET balance = balance + ? WHERE id = ?").bind(nominal, toWalletId).run();
+  } catch (err) {
+    await klaim.batal();
+    throw err;
+  }
 
   await clearSession(env, chatId);
   return {
@@ -855,6 +907,18 @@ export async function handleAdminCallback(env, callbackQuery) {
       }
       const { contactId, nominal, walletId } = session.data;
       payload = await selesaikanBayarHutang(env, chatId, employee, { contactId, nominal, walletId, kelebihan: arg });
+    } else if (ns === "dbl" && action === "ok") {
+      // Konfirmasi "Tetap catat" setelah peringatan dobel. Sesi diambil SEKALI (atomik):
+      // tap ganda pada tombol ini tidak bisa mencatat dua kali.
+      const d = await ambilSesiSatuKali(env, chatId, "awaiting_dobel");
+      if (!d) throw new Error("Konfirmasi ini sudah dipakai atau kedaluwarsa. Cek riwayat dulu sebelum mencatat ulang.");
+      if (d.aksi === "bayar_hutang") {
+        payload = await selesaikanBayarHutang(env, chatId, employee, { contactId: d.contactId, nominal: d.nominal, walletId: d.walletId, kelebihan: d.kelebihan, konfirmasiDobel: true });
+      } else if (d.aksi === "mutasi") {
+        payload = await eksekusiMutasi(env, chatId, employee, { fromWalletId: d.fromWalletId, toWalletId: d.toWalletId, nominal: d.nominal, konfirmasiDobel: true });
+      } else {
+        throw new Error("Aksi konfirmasi tidak dikenal.");
+      }
     } else if (ns === "p" && action === "l") {
       payload = await renderPpobList(env, Number(arg) || 0);
     } else if (ns === "p" && action === "s") {

@@ -2,6 +2,7 @@ import { Hono } from "hono";
 import { verifyTelegramInitData } from "./telegram-miniapp-auth.js";
 import { placePpobOrder, cekTagihan, finalizePpobOrder, kirimDepositPortalpulsa, formatBarisDeposit, checkDistributorBalance, batalkanDepositOtomatis } from "./ppob.js";
 import { DebtError, bayarHutang, titipUang, catatHutangManual } from "./debt.js";
+import { DobelError, klaimTransaksi, kunciMutasi, jendelaTransaksi } from "./anti-dobel.js";
 
 // ---------------------------------------------------------------------------
 // MINI APP TELEGRAM — dipasang di /api/miniapp/* (dipisah dari /api/* biasa
@@ -125,22 +126,23 @@ miniapp.get("/wallets", async (c) => {
 //   "titip"   -> pelanggan menitipkan uang: wajib walletId
 // Logikanya sama persis dengan dashboard web (debt.js).
 miniapp.post("/debts", async (c) => {
-  const { contactId, type, amount, note, walletId, kelebihan } = await c.req.json();
+  const { contactId, type, amount, note, walletId, kelebihan, konfirmasiDobel } = await c.req.json();
   const employee = c.get("employee");
   const noteFinal = note ? `${note} (via mini app oleh ${employee.name})` : `via mini app oleh ${employee.name}`;
   try {
     let contact;
     if (type === "cicilan") {
-      const r = await bayarHutang(c.env, { contactId, amount, walletId, kelebihan, note: noteFinal, employeeId: employee.employeeId });
+      const r = await bayarHutang(c.env, { contactId, amount, walletId, kelebihan, note: noteFinal, employeeId: employee.employeeId, konfirmasiDobel });
       contact = r.contact;
     } else if (type === "titip") {
-      const r = await titipUang(c.env, { contactId, amount, walletId, note: noteFinal, employeeId: employee.employeeId });
+      const r = await titipUang(c.env, { contactId, amount, walletId, note: noteFinal, employeeId: employee.employeeId, konfirmasiDobel });
       contact = r.contact;
     } else {
-      contact = await catatHutangManual(c.env, { contactId, type, amount, note: noteFinal });
+      contact = await catatHutangManual(c.env, { contactId, type, amount, note: noteFinal, konfirmasiDobel });
     }
     return c.json({ ok: true, contact });
   } catch (err) {
+    if (err instanceof DobelError) return c.json({ ok: false, error: err.message, code: "DUPLIKAT" }, 409);
     if (err instanceof DebtError) return c.json({ ok: false, error: err.message }, 400);
     throw err;
   }
@@ -353,7 +355,7 @@ miniapp.get("/portalpulsa/deposits", async (c) => {
 // ---------------------------------------------------------------------------
 miniapp.post("/mutasi", async (c) => {
   const employee = c.get("employee");
-  const { walletId, toWalletId, amount, note } = await c.req.json();
+  const { walletId, toWalletId, amount, note, konfirmasiDobel } = await c.req.json();
   if (!walletId || !toWalletId) {
     return c.json({ ok: false, error: "Akun asal dan akun tujuan wajib dipilih" }, 400);
   }
@@ -375,6 +377,20 @@ miniapp.post("/mutasi", async (c) => {
   const toWallet = await c.env.DB.prepare("SELECT * FROM wallets WHERE id = ?").bind(toWalletId).first();
   if (!toWallet) return c.json({ ok: false, error: "Akun tujuan tidak ditemukan" }, 404);
 
+  // Pelindung dobel (kunci SAMA dengan web & bot, jadi tercegat lintas kanal).
+  let klaim;
+  try {
+    klaim = await klaimTransaksi(c.env, {
+      kunci: kunciMutasi(walletId, toWalletId, mutasiTotal),
+      ringkasan: `mutasi antar akun Rp${mutasiTotal.toLocaleString("id-ID")} (${wallet.name} → ${toWallet.name})`,
+      menit: jendelaTransaksi("mutation"),
+      konfirmasi: !!konfirmasiDobel,
+    });
+  } catch (err) {
+    if (err instanceof DobelError) return c.json({ ok: false, error: err.message, code: "DUPLIKAT" }, 409);
+    throw err;
+  }
+  try {
   const noteFinal = note ? `${note} (via mini app oleh ${employee.name})` : `via mini app oleh ${employee.name}`;
   const shift = await c.env.DB.prepare("SELECT id FROM shifts WHERE employee_id = ? AND status = 'open'")
     .bind(employee.employeeId)
@@ -396,6 +412,10 @@ miniapp.post("/mutasi", async (c) => {
     fromWallet: wallet.name,
     toWallet: toWallet.name,
   });
+  } catch (err) {
+    await klaim.batal();
+    throw err;
+  }
 });
 
 // Riwayat mutasi terakhir (dipakai tab Mutasi mini app, sama data-nya dgn

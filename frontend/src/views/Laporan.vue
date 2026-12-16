@@ -138,7 +138,7 @@ async function submitExpense() {
   expenseMsg.value = "";
   error.value = "";
   try {
-    await api.post("/api/transactions", expenseForm.value);
+    await api.postAman("/api/transactions", expenseForm.value);
     expenseMsg.value = "Biaya operasional dicatat.";
     expenseForm.value.amount = 0;
     expenseForm.value.category = "";
@@ -173,7 +173,7 @@ async function submitOtherIncome() {
     }
   }
   try {
-    await api.post("/api/transactions", {
+    await api.postAman("/api/transactions", {
       type: "sale",
       category: otherIncomeForm.value.category,
       amount: otherIncomeForm.value.amount,
@@ -202,7 +202,7 @@ async function submitCapital() {
   capitalMsg.value = "";
   error.value = "";
   try {
-    await api.post("/api/transactions", {
+    await api.postAman("/api/transactions", {
       type: capitalForm.value.direction,
       category: capitalForm.value.category,
       amount: capitalForm.value.amount,

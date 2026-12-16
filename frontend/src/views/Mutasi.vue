@@ -58,7 +58,7 @@ async function submit() {
   }
   saving.value = true;
   try {
-    await api.post("/api/transactions", { ...form.value, type: "mutation" });
+    await api.postAman("/api/transactions", { ...form.value, type: "mutation" });
     okMsg.value = `Berhasil pindahkan ${rupiah(form.value.amount)} dari ${walletName(form.value.wallet_id)} ke ${walletName(form.value.to_wallet_id)}.`;
     form.value.amount = 0;
     form.value.note = "";
