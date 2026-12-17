@@ -6,15 +6,46 @@ compatibility_date = "2026-09-09"
 # PENTING: coba redam masalah "vars/secret ke-reset tiap deploy dari GitHub
 # integration Cloudflare" (bug resmi: github.com/cloudflare/workers-sdk/issues/8871).
 # keep_vars=true bilang ke Cloudflare "jangan hapus vars/secret yang sudah ada di
-# dashboard walau tidak disebut di [vars]
-# --- OkeConnect: SELURUHNYA lewat metode IP (H2H) via gateway di VPS (folder vps-gateway/) ---
-# Jalur Jabber OkeConnect sudah dihapus. Isi URL gateway (HTTPS):
+# dashboard walau tidak disebut di [vars] file ini". TIDAK 100% dijamin work di semua
+# kasus (ada laporan komunitas yang masih kena walau sudah pakai ini) — kalau secret
+# tetap hilang setelah ini, solusi paling pasti adalah pindah dari "GitHub integration"
+# bawaan Cloudflare ke GitHub Actions + wrangler-action (secret disimpan di GitHub,
+# di-inject ulang tiap deploy, bukan disimpan manual di dashboard Cloudflare).
+keep_vars = true
+
+# Satu cron saja (tiap 5 menit) supaya hemat kuota akun Workers Free (maks 5 cron
+# per AKUN, bukan per Worker). Semua jadwal lain dibedakan di scheduled() (index.js)
+# berdasarkan jam UTC dari event.scheduledTime:
+#   tiap 5 menit        -> cek ulang status order PPOB yang masih pending
+#   03:00 UTC (10 WIB)  -> bersih-bersih data lama (>1 tahun)
+#   23:00 UTC (06 WIB)  -> sinkron harga PPOB OkeConnect, sekali sehari
+#   (cek saldo distributor TIDAK otomatis — manual lewat tombol Cek Saldo)
+#   17:00 UTC (00 WIB)  -> snapshot harian Pertumbuhan Modal (modal.js)
+[triggers]
+crons = ["*/5 * * * *"]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "kasir-ppob-db"
+database_id = "16b154f7-7235-403e-9ddb-7dd1da4b20b7"
+
+[vars]
+# Alamat Jabber tujuan transaksi. OkeConnect kasih 2 opsi:
+#   okeconnect@gojabber.com        -> dapat bounce "service-unavailable" saat dites
+#   center@mitra.orderkuota.com    -> dicoba sebagai alternatif
+# Ganti nilainya di sini lalu `wrangler deploy` untuk tes cepat tanpa ubah kode.
+JABBER_TARGET = "center@mitra.orderkuota.com"
+# --- OkeConnect metode IP (H2H) lewat gateway di VPS (lihat folder vps-gateway/) ---
+# Isi URL gateway (HTTPS) untuk memakai metode IP; kosong = tetap Jabber seperti dulu.
 # OKECONNECT_GATEWAY_URL = "https://gateway.domain-anda.com"
+# Paksa mode kalau perlu (mis. kembali ke Jabber tanpa menghapus URL): "http" | "jabber"
+# OKECONNECT_MODE = "http"
 # Secret (wrangler secret put ...):
 #   OKECONNECT_GATEWAY_KEY       -> sama dengan GATEWAY_KEY di .env VPS
 #   OKECONNECT_CALLBACK_SECRET   -> bagian rahasia URL callback: https://<worker>/callback/okeconnect/<rahasia>
-# Pascabayar: inquiry memakai kode berawalan C (CPLA), payment berawalan B (BPLA) — kedua kode
-# ada di katalog; payment hanya diterima setelah inquiry berhasil (maks. 30 menit) untuk nomor yang sama.
+# Opsional: format perintah cek status order pending. Bawaan "CEK.{target}"
+# (CEK + nomor tujuan). Placeholder: {ref} {product} {target} {pin}.
+# JABBER_CEK_TEMPLATE = "CEK.{target}"
 
 # Target Jabber provider portalpulsa. Dicoba dulu "trx@im.portalpulsa.com"
 # (pola JID resmi mirip OkeConnect center@mitra.orderkuota.com) — kalau tidak
@@ -25,8 +56,10 @@ PORTALPULSA_TARGET = "trx@im.portalpulsa.com"
 # Settings -> Variables and Secrets -> tipe "Secret")
 #   TELEGRAM_BOT_TOKEN     -> token bot dari @BotFather
 #   TELEGRAM_SECRET        -> token rahasia untuk validasi webhook Telegram
-#   JABBER_JID / JABBER_PASSWORD -> HANYA dipakai sebagai cadangan akun Jabber portalpulsa kalau
-#                              PORTALPULSA_JID/PASSWORD kosong. OkeConnect tidak lagi memakai Jabber.
+#   JABBER_JID             -> akun Jabber OkeConnect yang Anda daftarkan SENDIRI (bukan ID OrderKuota OK310547),
+#                              harus sama dengan yang diisi di kolom "Jabber 1" Pengaturan OkeConnect
+#   JABBER_PASSWORD        -> password akun Jabber OkeConnect tersebut (bukan password OrderKuota)
+#   JABBER_PIN             -> PIN transaksi PPOB OkeConnect Anda
 #   PORTALPULSA_JID        -> (OPSIONAL) isi HANYA kalau akun Jabber portalpulsa BEDA dari OkeConnect.
 #                              Kalau kosong, otomatis pakai JABBER_JID yang sama (kasus umum: JID yang
 #                              sama didaftarkan ke semua provider, mis. ysudarto@jabb.im)

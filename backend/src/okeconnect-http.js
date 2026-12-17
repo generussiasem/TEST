@@ -6,8 +6,9 @@
 // gateway di VPS (header X-Gateway-Key), dan gateway yang menembak
 // https://h2h.okeconnect.com. memberID/PIN/password H2H hanya ada di VPS.
 //
-// OkeConnect SELALU lewat gateway (H2H). Jalur Jabber OkeConnect sudah dihapus;
-// jalur Jabber hanya tersisa untuk portalpulsa (tidak diubah).
+// Mode (variabel OKECONNECT_MODE): "http" | "jabber". Kalau kosong: "http" bila
+// OKECONNECT_GATEWAY_URL terisi, selain itu "jabber" (perilaku lama) — jadi
+// deploy ini aman sebelum VPS siap.
 //
 // Format jawaban H2H sengaja DISERAGAMKAN ke format balasan Jabber supaya semua
 // logika lama (detectPpobStatus, cocokkanBalasanCek, prosesPesanJabber) tetap
@@ -15,14 +16,40 @@
 // dan pada balasan "R#1733..." dikembalikan menjadi "R#TX1733...".
 // ---------------------------------------------------------------------------
 
+export function modeOkeconnect(env) {
+  const m = String(env.OKECONNECT_MODE || "").trim().toLowerCase();
+  if (m === "http" || m === "jabber") return m;
+  return env.OKECONNECT_GATEWAY_URL ? "http" : "jabber";
+}
+
 export function assertGatewayLengkap(env) {
   const kurang = ["OKECONNECT_GATEWAY_URL", "OKECONNECT_GATEWAY_KEY"].filter((k) => !env[k]);
   if (kurang.length) {
     throw new Error(
-      `Gateway OkeConnect belum lengkap — variabel berikut masih kosong: ${kurang.join(", ")}. ` +
+      `Metode IP OkeConnect belum lengkap — variabel berikut masih kosong: ${kurang.join(", ")}. ` +
         `Isi lewat Cloudflare Settings > Variables and Secrets (lihat vps-gateway/README.md).`
     );
   }
+}
+
+/**
+ * Jalur kirim OkeConnect untuk satu kebutuhan: "http" (gateway VPS) atau "jabber".
+ *
+ * Di mode IP, OkeConnect TIDAK PERNAH jatuh ke Jabber — termasuk tagihan pascabayar
+ * (listrik, PDAM, dst.). Format H2H pascabayar belum ada di dokumentasi yang kami
+ * pegang (hanya saldo, transaksi, cek status, callback), dan perintah pascabayar
+ * lewat Jabber pun tercatat belum dikonfirmasi CS. Salah format = salah bayar tagihan,
+ * jadi pascabayar sengaja berhenti dengan pesan jelas sampai formatnya dipastikan,
+ * bukan menebak. (Jabber di Worker tetap dipakai portalpulsa — itu tidak berubah.)
+ */
+export const PESAN_PASCA_BELUM_ADA =
+  "Tagihan pascabayar OkeConnect (listrik/PDAM/dll.) lewat metode IP belum bisa dipakai: format H2H pascabayar belum ada di dokumentasi. " +
+  "Minta dokumentasi H2H bagian pascabayar/tagihan ke CS OkeConnect (cara cek tagihan, cara bayar, dan format refID-nya), lalu format itu akan dipasang.";
+
+export function jalurOkeconnect(env, { pasca = false } = {}) {
+  if (modeOkeconnect(env) !== "http") return "jabber";
+  if (pasca) throw new Error(PESAN_PASCA_BELUM_ADA);
+  return "http";
 }
 
 /** "TX1733000000000" -> "1733000000000" (refID H2H berupa angka). */
@@ -83,8 +110,21 @@ async function panggilGateway(env, path, body = {}) {
   return data;
 }
 
+// Jawaban penolakan otorisasi H2H (HTTP 200 dengan teks biasa). Daftar ini mengikuti wrapper PHP tidak resmi
+// "okeconnect-php" + dokumentasi PDF. Ini berarti permintaan DITOLAK sebelum diproses (bukan pending).
+const POLA_TOLAK = [
+  { re: /^\s*(too short|pengguna tidak ditemukan)\s*$/i, pesan: (m) => `OkeConnect tidak mengenali Member ID (jawaban: "${m[1]}"). Cek OKECONNECT_MEMBER_ID di .env VPS.` },
+  { re: /\bpin salah\b/i, pesan: () => "PIN transaksi salah. Cek OKECONNECT_PIN di .env VPS." },
+  { re: /\bpassword salah\b/i, pesan: () => "Password H2H salah. Cek OKECONNECT_PASSWORD di .env VPS (password yang diatur di halaman Transaksi via IP)." },
+  { re: /ip tidak sesuai\s*@\s*([0-9a-f.:]+)/i, pesan: (m) => `IP VPS tidak sesuai: OkeConnect melihat permintaan dari IP ${m[1]}. Daftarkan IP itu di dashboard OkeConnect (Transaksi via IP).` },
+];
+
 function ambilTeks(data) {
   const text = normalisasiBalasanOke(data.text);
+  for (const { re, pesan } of POLA_TOLAK) {
+    const m = text.match(re);
+    if (m) throw errorGateway("OKE_AUTH", `OkeConnect menolak: ${pesan(m)}`);
+  }
   if (data.status >= 400) {
     // mis. 403 = IP VPS belum didaftarkan di dashboard OkeConnect
     throw errorGateway("UPSTREAM_HTTP", `OkeConnect menjawab HTTP ${data.status}${text ? `: ${text.slice(0, 200)}` : ""}. Pastikan IP VPS sudah didaftarkan di dashboard OkeConnect (Transaksi via IP).`);
@@ -108,7 +148,7 @@ export async function okeconnectTrx(env, { product, dest, refId, qty = null, cek
 /** Untuk kartu status di menu: mode, kesehatan gateway, dan IP publik VPS (untuk didaftarkan ke OkeConnect). */
 export async function statusGatewayOkeconnect(env) {
   const hasil = {
-    mode: "http",
+    mode: modeOkeconnect(env),
     gatewayDiatur: !!(env.OKECONNECT_GATEWAY_URL && env.OKECONNECT_GATEWAY_KEY),
     callbackDiatur: !!env.OKECONNECT_CALLBACK_SECRET,
     gatewayHost: null,

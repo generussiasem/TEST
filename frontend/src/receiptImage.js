@@ -744,7 +744,9 @@ export function buatStrukTagihanListrik(d) {
  */
 export function parseStrukPulsa(rawReply) {
   const text = String(rawReply || "");
-  const snMatch = text.match(/SN\s*:?\s*([\w-]{6,})/i);
+  // Callback OkeConnect menulis "SUKSES. SN/Ref: R210630.2203.210045. Saldo ..." (ada "/Ref" dan
+  // SN bertitik-titik), jadi pola menerima "SN/Ref" dan segmen berpemisah titik.
+  const snMatch = text.match(/SN(?:\/Ref)?\s*:?\s*([\w-]{6,}(?:\.[\w-]+)*)/i);
   return { sn: snMatch ? snMatch[1] : null };
 }
 

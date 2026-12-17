@@ -31,9 +31,9 @@ curl "https://api.telegram.org/bot<TOKEN>/setWebhook?url=https://<WORKER_URL>/te
 ```
 wrangler secret put TELEGRAM_BOT_TOKEN
 wrangler secret put TELEGRAM_SECRET
-wrangler secret put OKECONNECT_GATEWAY_KEY      # kunci gateway VPS (lihat ../vps-gateway/README.md)
-wrangler secret put OKECONNECT_CALLBACK_SECRET  # rahasia URL callback OkeConnect
-# Hanya kalau memakai portalpulsa (Jabber): PORTALPULSA_JID, PORTALPULSA_PASSWORD, PORTALPULSA_PIN
+wrangler secret put JABBER_JID        # akun Jabber yang Anda daftarkan sendiri (bukan akun OrderKuota)
+wrangler secret put JABBER_PASSWORD   # password akun Jabber tersebut
+wrangler secret put JABBER_PIN        # PIN transaksi PPOB Anda
 wrangler secret put AUTH_SECRET       # string acak panjang, buat tanda-tangan sesi login karyawan
 wrangler secret put PRICE_LIST_URL    # link JSON harga dari CS OkeConnect (opsional, buat /cari)
 ```
@@ -219,122 +219,11 @@ bagian yang ditutup titipan juga tidak menambah dompet.
 - Transaksi PPOB **lama** tidak dikoreksi: uangnya tidak pernah tercatat masuk.
   Sesuaikan saldo dompet sekali secara manual (Modal Masuk atau Mutasi).
 
-## Cek status order PPOB
+## Cek status order PPOB (Jabber)
 
-Tombol **Cek Ulang Status** dan cron memakai H2H `check=1` untuk OkeConnect, dan perintah Jabber
-`STATUS {nomor}` untuk portalpulsa. (Format `CEK.{nomor}` di bawah adalah riwayat jalur Jabber OkeConnect lama.)
-
-Balasan OkeConnect berbentuk daftar tanpa ref order:
-
-    @21/09/2026 - OK310547
-    FIBN7.085741114833 16:36 Sukses SN :04291288217899834259.
-
-Order dicocokkan lewat **kode produk + nomor tujuan + tanggal + jam** (jam
-harus dalam ±60 menit dari waktu order dibuat, dianggap WIB). Kalau balasan
-memuat ref order, ref dipakai lebih dulu. Kalau tidak bisa dicocokkan dengan
-yakin (tidak ada baris cocok, atau ada beberapa baris cocok dengan status
-berbeda), status dibiarkan dan balasan diberi peringatan — periksa manual lalu
-pakai **Ubah Status** (admin). Perintah CEK hanya menampilkan transaksi pada
-tanggal di header, jadi order hari sebelumnya harus dikoreksi manual.
-
-## Solusi "online terus" — Relay Jabber
-
-Worker hanya login sebentar per permintaan, jadi hasil akhir order (balasan
-kedua dari OkeConnect) bisa hilang begitu sesi Worker selesai. Folder
-`relay/` berisi program kecil (tanpa dependensi, cukup Node.js) yang
-dijalankan di HP Android atau PC yang menyala terus, login dengan akun
-Jabber yang sama tapi priority lebih rendah, lalu meneruskan setiap balasan
-ke Worker lewat `/api/relay/jabber`. Lihat `relay/README.md` untuk
-pemasangan lengkap.
-
-**Sebelum dipakai:**
-1. Jalankan migrasi `migrations/2026-09-add-relay-jabber.sql` di D1.
-2. Isi variabel **RELAY_SECRET** di Dashboard Cloudflare (Worker → Settings
-   → Variables and Secrets) — kunci acak panjang, sama persis dengan
-   `.env` relay.
-3. Deploy Worker, lalu pasang & jalankan relay sesuai panduannya.
-
-Order tunai tetap menunggu konfirmasi kasir (pilih dompet penerima) walau
-statusnya sudah diketahui lewat relay. Order utang tetap dicatat otomatis.
-Lencana status relay tampil di halaman **Pulsa & PPOB**.
-
-## Cetak Struk Tagihan (embed eksternal, opsional)
-
-Menu **Cetak Struk Tagihan** menampilkan alat cetak struk manual dari
-OkeConnect (`namatoko.cetakstr.uk`) lewat iframe di dalam dashboard. Ini
-sepenuhnya opsional dan di luar kendali kita — isi URL-nya di
-**Pengaturan Toko** (kolom `cetak_struk_url`); kosongkan untuk
-menyembunyikan menu ini. Tidak ada data transaksi yang mengalir otomatis
-ke/dari alat itu — isinya diisi manual oleh kasir.
-
-**Sebelum dipakai:** jalankan migrasi
-`migrations/2026-09-add-cetak-struk-url.sql` di D1.
-
-## Harga jual standar (HPP + persentase laba)
-
-Admin mengatur di **Pengaturan → Harga Jual Standar**: **persentase laba dari HPP** (markup, bukan dari harga jual), **pembulatan ke atas** (default Rp1.000), dan **kategori yang tidak ikut persentase** (default `TAGIHAN`, `AIR PDAM` = pascabayar). Harga standar = `HPP × (1 + persen)` dibulatkan ke atas.
-
-- Semua produk PPOB OkeConnect **ikut persentase** (tidak ada "kunci harga"), kecuali kategori pengecualian di atas, produk **portalpulsa**, dan barang warung (tanpa kode).
-- Harga jual produk yang ikut **selalu harga standar**: dikoreksi di tiap sinkron (hanya baris yang beda yang ditulis), saat modal berubah, saat produk diedit/ditambah di halaman Produk, dan saat persentase disimpan — dengan **pratinjau** jumlah produk yang berubah dan konfirmasi dulu.
-- Persentase **kosong = fitur mati**: produk baru untung Rp0 dan harga lama tidak disentuh.
-- Harga yang diketik kasir di **kotak konfirmasi transaksi** hanya berlaku untuk transaksi itu (laporan & struk); harga produk tidak berubah. Produk yang tidak ikut persentase tetap menyimpan harga terakhir sebagai isian awal.
-- Penerapan pertama bisa menulis ribuan baris; kalau kena batas Worker, sisanya dilanjutkan sinkron berikutnya.
-- Migrasi wajib sebelum deploy: `migrations/2026-11-07-add-products-manually-disabled.sql`. (Kolom `products.price_locked` dari versi sebelumnya, kalau sudah terlanjur dibuat, tidak dipakai lagi dan boleh dibiarkan.)
-
-## Token PLN portalpulsa
-
-Formatnya beda dari produk portalpulsa lain: `kode idpelanggan NoHP PIN` (mis. `PLN100 04341314134 085313000066 <PIN>`). Produk dikenali dari **awalan kode** (default `PLN`, diatur admin di **Pengaturan → Token PLN Portalpulsa**). Kasir cukup mengetik ID pelanggan — **No. HP bawaan** (nomor toko, juga diatur di Pengaturan) dipakai otomatis — atau `IDPEL NOHP` (dipisah spasi) untuk nomor lain. Kalau No. HP tidak ada sama sekali, order ditolak dengan pesan jelas sebelum apa pun dikirim ke provider. Struk dan laporan menampilkan ID pelanggan sebagai tujuan. Tidak ada migrasi baru (pengaturan disimpan di `app_state`).
-
-## Menu Deposit Portalpulsa
-
-Deposit saldo portalpulsa punya menu sendiri (**Deposit Portalpulsa**, khusus admin, di bawah Pengaturan Toko di sidebar; rute `/deposit-portalpulsa`) — dulu berupa kartu di halaman Pengaturan Toko. Isinya: saldo distributor + tombol Cek Saldo (yang juga mengonfirmasi deposit otomatis kalau saldo naik persis sebesar nominal transfer), form Kirim Deposit, dan Riwayat Deposit yang menyegarkan diri tiap menit. Tidak ada perubahan backend/migrasi.
-
-## Menu Katalog Paket (situs luar)
-
-Menu **Katalog Paket** (semua karyawan, rute `/katalog-paket`) menanam situs paket pihak lain lewat iframe, dengan tombol "Buka di tab baru" sebagai cadangan kalau situsnya memblokir tampilan tertanam. Alamat diatur admin di **Pengaturan → Katalog Paket (situs luar)** (disimpan di `app_state`, kosong = bawaan `https://kodebayar.web.id/`; hanya http/https yang diterima). Iframe memakai `sandbox` tanpa `allow-top-navigation`, jadi situs luar tidak bisa mengalihkan halaman aplikasi. Tidak ada migrasi.
-
-## Center Jabber (cadangan otomatis)
-
-Menu **Center Jabber** (admin) mengatur daftar alamat Jabber tujuan **portalpulsa** (OkeConnect sudah tanpa Jabber).
-Center 1 dicoba dulu; bila tidak ada balasan sama sekali dalam N detik (5–20, bawaan 12) atau pesan
-dipantulkan server, perintah yang sama dikirim ke Center 2, dst. Daftar disimpan di tabel `app_state`
-(kunci `jabber_centers`) — tidak perlu migrasi baru. Bila daftar kosong, dipakai `PORTALPULSA_TARGET` seperti sebelumnya. Deposit portalpulsa tidak ikut cadangan.
-Endpoint: `GET/PUT /api/jabber-centers`, `POST /api/jabber-centers/tes` (cek saldo ke satu center).
-
-## Anti-dobel (pencatatan ganda)
-
-`src/anti-dobel.js` mencegah transaksi tercatat dua kali (mis. pembayaran hutang di Telegram dicatat ulang karena
-dikira belum masuk). Berlaku untuk web, Mini App, dan bot Telegram sekaligus:
-
-- Transaksi identik (jenis + kontak/dompet + nominal [+ isi keranjang]) dalam jendela waktu ditolak dengan
-  `409 {code:"DUPLIKAT"}` kecuali dikirim `konfirmasi_dobel:true` (Mini App: `konfirmasiDobel`). Jendela:
-  penjualan 1 menit, hutang/titipan/pinjaman 30 menit, mutasi/pengeluaran/modal 10 menit.
-- Klaim atomik di tabel `anti_dobel` — dua tap bersamaan hanya satu yang lolos; klaim dilepas bila penulisan gagal.
-- Update Telegram dengan `update_id` yang sama (dikirim ulang Telegram) hanya diproses sekali.
-- Konfirmasi order PPOB (`finalizePpobOrder`) atomik terhadap permintaan ganda.
-- Migrasi: `migrations/2026-12-07-add-anti-dobel.sql` (opsional — tabel dibuat otomatis kalau belum ada).
-
-## OkeConnect via IP (H2H) + gateway VPS
-
-**Seluruh** transaksi OkeConnect (prabayar dan pascabayar) lewat metode **Transaksi via IP**: Worker memanggil
-gateway di VPS (`../vps-gateway/`), gateway menembak `h2h.okeconnect.com` dari IP tetap VPS. Jalur Jabber
-OkeConnect sudah dihapus; `OKECONNECT_GATEWAY_URL` dan `OKECONNECT_GATEWAY_KEY` wajib diisi. Kode: `src/okeconnect-http.js`.
-
-* Order prabayar, cek saldo, dan cek ulang status (`check=1`) lewat H2H; hasil akhir lewat callback
-  `GET /callback/okeconnect/<OKECONNECT_CALLBACK_SECRET>?refid=&message=`.
-* **Pascabayar**: kode cek dan kode bayar dikirim apa adanya dari katalog produk (tidak diturunkan dari awalan
-  `C`/`B`). Pengamannya nama produk: cek harus bernama "Cek …", bayar harus "Bayar …". Payment hanya diterima kalau ada cek sukses untuk nomor yang sama dalam 30 menit terakhir, dan satu
-  cek hanya untuk satu pembayaran.
-* refID dikirim sebagai angka (`TX1733…` → `1733…`), dan `R#1733…` pada balasan dikembalikan ke `R#TX1733…`.
-* Portalpulsa tetap Jabber. Panduan pasang: `../vps-gateway/README.md`.
-  dan bot memberi tahu. Order Utang tetap dicatat otomatis.
-- Transaksi PPOB **lama** tidak dikoreksi: uangnya tidak pernah tercatat masuk.
-  Sesuaikan saldo dompet sekali secara manual (Modal Masuk atau Mutasi).
-
-## Cek status order PPOB
-
-Tombol **Cek Ulang Status** dan cron memakai H2H `check=1` untuk OkeConnect, dan perintah Jabber
-`STATUS {nomor}` untuk portalpulsa. (Format `CEK.{nomor}` di bawah adalah riwayat jalur Jabber OkeConnect lama.)
+Tombol **Cek Ulang Status** dan cron mengirim `CEK.{nomor tujuan}` (mis.
+`CEK.085741114833`). Format bisa diganti tanpa ubah kode lewat variabel
+`JABBER_CEK_TEMPLATE` (placeholder `{ref}` `{product}` `{target}` `{pin}`).
 
 Balasan OkeConnect berbentuk daftar tanpa ref order:
 
@@ -407,10 +296,11 @@ Menu **Katalog Paket** (semua karyawan, rute `/katalog-paket`) menanam situs pak
 
 ## Center Jabber (cadangan otomatis)
 
-Menu **Center Jabber** (admin) mengatur daftar alamat Jabber tujuan **portalpulsa** (OkeConnect sudah tanpa Jabber).
+Menu **Center Jabber** (admin) mengatur daftar alamat Jabber tujuan per provider (OkeConnect, portalpulsa).
 Center 1 dicoba dulu; bila tidak ada balasan sama sekali dalam N detik (5–20, bawaan 12) atau pesan
 dipantulkan server, perintah yang sama dikirim ke Center 2, dst. Daftar disimpan di tabel `app_state`
-(kunci `jabber_centers`) — tidak perlu migrasi baru. Bila daftar kosong, dipakai `PORTALPULSA_TARGET` seperti sebelumnya. Deposit portalpulsa tidak ikut cadangan.
+(kunci `jabber_centers`) — tidak perlu migrasi baru. Bila daftar kosong, dipakai `JABBER_TARGET` /
+`PORTALPULSA_TARGET` seperti sebelumnya. Deposit portalpulsa tidak ikut cadangan.
 Endpoint: `GET/PUT /api/jabber-centers`, `POST /api/jabber-centers/tes` (cek saldo ke satu center).
 
 ## Anti-dobel (pencatatan ganda)
@@ -435,4 +325,6 @@ gateway menembak `h2h.okeconnect.com` dari IP tetap VPS. Aktif otomatis bila `OK
 * Order prabayar, cek saldo, dan cek ulang status (`check=1`) lewat H2H; hasil akhir lewat callback
   `GET /callback/okeconnect/<OKECONNECT_CALLBACK_SECRET>?refid=&message=`.
 * refID dikirim sebagai angka (`TX1733…` → `1733…`), dan `R#1733…` pada balasan dikembalikan ke `R#TX1733…`.
-* Pascabayar OkeConnect & portalpulsa tetap Jabber. Panduan pasang: `../vps-gateway/README.md`.
+* Di mode IP, OkeConnect tidak pernah memakai Jabber. Tagihan **pascabayar** (listrik/PDAM) sengaja berhenti dengan pesan
+  jelas sampai format H2H-nya dipastikan CS OkeConnect (tidak ada di dokumentasi). Portalpulsa tetap Jabber.
+  Panduan pasang: `../vps-gateway/README.md`.

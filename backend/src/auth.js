@@ -67,7 +67,6 @@ async function hmac(secret, message) {
 }
 
 export async function createToken(env, payload, ttlSeconds = 60 * 60 * 12) {
-  if (!env.AUTH_SECRET) throw new Error("AUTH_SECRET belum diatur di Worker");
   const body = { ...payload, exp: Date.now() + ttlSeconds * 1000 };
   const payloadB64 = toBase64Url(new TextEncoder().encode(JSON.stringify(body)));
   const sig = await hmac(env.AUTH_SECRET, payloadB64);
@@ -75,7 +74,7 @@ export async function createToken(env, payload, ttlSeconds = 60 * 60 * 12) {
 }
 
 export async function verifyToken(env, token) {
-  if (!token || !env.AUTH_SECRET) return null; // tanpa secret, tidak ada token yang boleh dianggap valid
+  if (!token) return null;
   const [payloadB64, sig] = token.split(".");
   if (!payloadB64 || !sig) return null;
   const expectedSig = await hmac(env.AUTH_SECRET, payloadB64);
@@ -91,14 +90,7 @@ export async function requireAuth(c, next) {
   const token = authHeader.replace(/^Bearer\s+/i, "");
   const payload = await verifyToken(c.env, token);
   if (!payload) return c.json({ ok: false, error: "Belum login / sesi kedaluwarsa" }, 401);
-  // Token bersifat stateless, jadi status akun dicek ke DB di setiap request: karyawan yang
-  // dinonaktifkan/dihapus langsung kehilangan akses, dan role selalu mengikuti DB
-  // (bukan role lama yang tertanam di token).
-  const row = await c.env.DB.prepare("SELECT id, role, name, active FROM employees WHERE id = ?")
-    .bind(payload.employeeId)
-    .first();
-  if (!row || !row.active) return c.json({ ok: false, error: "Akun nonaktif atau tidak ditemukan" }, 401);
-  c.set("employee", { ...payload, role: row.role, name: row.name });
+  c.set("employee", payload);
   await next();
 }
 
@@ -109,59 +101,4 @@ export async function requireAdmin(c, next) {
     return c.json({ ok: false, error: "Khusus admin" }, 403);
   }
   await next();
-}
-
-// ---------------------------------------------------------------------------
-// Pembatas percobaan login (tersimpan di tabel app_state, jadi berlaku lintas isolate Worker).
-// Dua lapis: per (IP + username) maksimal 5 gagal / 15 menit, dan per IP maksimal 20 gagal /
-// 15 menit. Login berhasil menghapus hitungan pasangan IP+username-nya.
-// ---------------------------------------------------------------------------
-const JENDELA_LOGIN_MS = 15 * 60 * 1000;
-const BATAS_LOGIN = { pasangan: 5, ip: 20 };
-
-function kunciLogin(c, username) {
-  const ip = c.req.header("cf-connecting-ip") || "tak-dikenal";
-  const user = String(username || "").trim().toLowerCase().slice(0, 64);
-  return { ip, kIp: `loginfail:ip:${ip}`, kPasangan: `loginfail:${ip}:${user}` };
-}
-
-async function bacaHitungan(env, key) {
-  const row = await env.DB.prepare("SELECT value FROM app_state WHERE key = ?").bind(key).first();
-  if (!row?.value) return { n: 0, sejak: Date.now() };
-  try {
-    const v = JSON.parse(row.value);
-    if (Date.now() - v.sejak > JENDELA_LOGIN_MS) return { n: 0, sejak: Date.now() };
-    return { n: Number(v.n) || 0, sejak: Number(v.sejak) || Date.now() };
-  } catch (_) {
-    return { n: 0, sejak: Date.now() };
-  }
-}
-
-async function simpanHitungan(env, key, v) {
-  await env.DB.prepare(
-    `INSERT INTO app_state (key, value, updated_at) VALUES (?, ?, datetime('now'))
-     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
-  )
-    .bind(key, JSON.stringify(v))
-    .run();
-}
-
-/** true kalau login untuk IP/username ini sedang dikunci. */
-export async function loginDikunci(c, username) {
-  const { kIp, kPasangan } = kunciLogin(c, username);
-  const [a, b] = await Promise.all([bacaHitungan(c.env, kIp), bacaHitungan(c.env, kPasangan)]);
-  return a.n >= BATAS_LOGIN.ip || b.n >= BATAS_LOGIN.pasangan;
-}
-
-export async function catatLoginGagal(c, username) {
-  const { kIp, kPasangan } = kunciLogin(c, username);
-  for (const k of [kIp, kPasangan]) {
-    const v = await bacaHitungan(c.env, k);
-    await simpanHitungan(c.env, k, { n: v.n + 1, sejak: v.sejak });
-  }
-}
-
-export async function catatLoginBerhasil(c, username) {
-  const { kPasangan } = kunciLogin(c, username);
-  await c.env.DB.prepare("DELETE FROM app_state WHERE key = ?").bind(kPasangan).run();
 }

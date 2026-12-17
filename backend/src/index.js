@@ -3,8 +3,8 @@ import { cors } from "hono/cors";
 import { sendJabberCommand, listenJabberMessages, setJabberReplyHook } from "./jabber.js";
 import { sendTelegramMessage } from "./telegram.js";
 import { placePpobOrder, recordPpobSale, cekTagihan, detectPpobStatus, cocokkanBalasanCek, extractTokenCode, syncPpobPrices, getPengaturanTokenPln, setPengaturanTokenPln, getPengaturanHarga, setPengaturanHarga, normalisasiPengaturanHarga, normalisasiUrlKatalog, KATALOG_PAKET_URL_DEFAULT, pratinjauHargaStandar, terapkanHargaStandarSemua, tentukanHargaEditManual, getProviderConfig, finalizePpobOrder, checkDistributorBalance, cekSaldoOtomatisDepositPending, batalkanDepositOtomatis, getDompetDepositOkeconnect, setDompetDepositOkeconnect, parseTagihanListrikDetail, parsePortalpulsaDetail, assertCfgComplete, kirimDepositPortalpulsa, parseDepositSusulan, selesaikanDepositSusulan, tandaiDepositKadaluwarsa, formatBarisDeposit, kirimJabberDenganCadangan, getCenterJabber, setCenterJabber, tesCenterJabber, bacaPindahCenterTerakhir, bacaSemuaCenter, NO_REPLY_DETIK, BATAS_JUMLAH_CENTER } from "./ppob.js";
-import { hashPassword, verifyPassword, createToken, requireAuth, requireAdmin, loginDikunci, catatLoginGagal, catatLoginBerhasil } from "./auth.js";
-import { okeconnectTrx, normalisasiBalasanOke, statusGatewayOkeconnect, assertGatewayLengkap } from "./okeconnect-http.js";
+import { hashPassword, verifyPassword, createToken, requireAuth, requireAdmin } from "./auth.js";
+import { modeOkeconnect, okeconnectTrx, normalisasiBalasanOke, statusGatewayOkeconnect } from "./okeconnect-http.js";
 import { DobelError, klaimTransaksi, klaimSekali, kunciMutasi, kunciTransaksiKas, jendelaTransaksi, LABEL_JENIS } from "./anti-dobel.js";
 import { getEmployeeByChatId, handleLinkCommand, sendMainMenu, handleAdminCallback, handleAdminSessionMessage } from "./bot-admin.js";
 import { hitungAsetBersih, catatSnapshotModalHarian } from "./modal.js";
@@ -53,26 +53,13 @@ app.post("/api/setup", async (c) => {
   if (existing.n > 0) {
     return c.json({ ok: false, error: "Setup sudah pernah dilakukan" }, 403);
   }
-  let body;
-  try {
-    body = await c.req.json();
-  } catch (_) {
-    return c.json({ ok: false, error: "JSON tidak valid" }, 400);
-  }
-  const name = String(body?.name ?? "").trim();
-  const username = String(body?.username ?? "").trim();
-  const password = String(body?.password ?? "");
-  if (!name || !username) return c.json({ ok: false, error: "Nama dan username wajib diisi" }, 400);
-  if (password.length < 8) return c.json({ ok: false, error: "Password minimal 8 karakter" }, 400);
+  const { name, username, password } = await c.req.json();
   const password_hash = await hashPassword(password);
-  // INSERT ... WHERE NOT EXISTS: atomik, jadi dua permintaan setup bersamaan tidak bisa
-  // sama-sama menjadi admin pertama.
-  const r = await c.env.DB.prepare(
-    "INSERT INTO employees (name, username, password_hash, role) SELECT ?, ?, ?, 'admin' WHERE NOT EXISTS (SELECT 1 FROM employees)"
+  await c.env.DB.prepare(
+    "INSERT INTO employees (name, username, password_hash, role) VALUES (?, ?, ?, 'admin')"
   )
     .bind(name, username, password_hash)
     .run();
-  if (!r.meta?.changes) return c.json({ ok: false, error: "Setup sudah pernah dilakukan" }, 403);
   return c.json({ ok: true });
 });
 
@@ -82,19 +69,14 @@ app.post("/api/setup", async (c) => {
 
 app.post("/api/auth/login", async (c) => {
   const { username, password } = await c.req.json();
-  if (await loginDikunci(c, username)) {
-    return c.json({ ok: false, error: "Terlalu banyak percobaan login gagal. Coba lagi dalam 15 menit." }, 429);
-  }
   const employee = await c.env.DB.prepare(
     "SELECT * FROM employees WHERE username = ? AND active = 1"
   )
     .bind(username)
     .first();
   if (!employee || !(await verifyPassword(password, employee.password_hash))) {
-    await catatLoginGagal(c, username);
     return c.json({ ok: false, error: "Username atau password salah" }, 401);
   }
-  await catatLoginBerhasil(c, username);
   const token = await createToken(c.env, { employeeId: employee.id, role: employee.role, name: employee.name });
   return c.json({ ok: true, token, employee: { id: employee.id, name: employee.name, role: employee.role } });
 });
@@ -493,12 +475,12 @@ app.put("/api/katalog-paket-url", requireAdmin, async (c) => {
 // kirimJabberDenganCadangan di ppob.js). Hanya admin.
 // ---------------------------------------------------------------------------
 app.get("/api/jabber-centers", requireAdmin, async (c) => {
-  // OkeConnect sudah tanpa Jabber — hanya portalpulsa yang punya daftar center.
-  const [portalpulsa, terakhirPindah] = await Promise.all([
+  const [okeconnect, portalpulsa, terakhirPindah] = await Promise.all([
+    getCenterJabber(c.env, "okeconnect"),
     getCenterJabber(c.env, "portalpulsa"),
     bacaPindahCenterTerakhir(c.env),
   ]);
-  return c.json({ portalpulsa, terakhirPindah, batas: { jumlah: BATAS_JUMLAH_CENTER, detik: NO_REPLY_DETIK } });
+  return c.json({ okeconnect, portalpulsa, terakhirPindah, batas: { jumlah: BATAS_JUMLAH_CENTER, detik: NO_REPLY_DETIK } });
 });
 app.put("/api/jabber-centers", requireAdmin, async (c) => {
   try {
@@ -2106,10 +2088,8 @@ app.post("/api/ppob-orders/:refId/konfirmasi", async (c) => {
 
 app.post("/telegram/webhook", async (c) => {
   // Validasi header rahasia supaya endpoint tidak bisa dipanggil sembarangan
-  // Tolak juga kalau TELEGRAM_SECRET belum diatur di Worker: tanpa ini, header yang
-  // tidak dikirim (undefined) akan "cocok" dengan secret yang hilang (undefined).
-  const secret = c.req.header("x-telegram-bot-api-secret-token") || "";
-  if (!c.env.TELEGRAM_SECRET || !samaAmanString(secret, c.env.TELEGRAM_SECRET)) return c.text("forbidden", 403);
+  const secret = c.req.header("x-telegram-bot-api-secret-token");
+  if (secret !== c.env.TELEGRAM_SECRET) return c.text("forbidden", 403);
 
   const update = await c.req.json();
 
@@ -2293,31 +2273,33 @@ async function prosesUpdateTelegram(c, update) {
 // layar) TIDAK auto-catat — biarkan kasir muncul kotak konfirmasi harga dulu
 // (sama seperti order yang baru saja dibuat), baru dicatat lewat /konfirmasi.
 async function recheckOrder(env, order, { autoRecord } = {}) {
-  let rawReply;
-  if (order.provider === "okeconnect") {
-    // OkeConnect: cek status lewat H2H (check=1) dengan kode produk yang BENAR-BENAR
-    // dikirim — untuk pascabayar itu kode payment (B...), bukan kode katalog; kodenya
-    // dibaca dari request_body ("H2H product=BPLA&dest=...").
-    assertGatewayLengkap(env);
-    const m = String(order.request_body || "").match(/^H2H product=([A-Za-z0-9_-]+)/);
-    rawReply = await okeconnectTrx(env, { product: m ? m[1] : order.product_code, dest: order.target, refId: order.ref_id, cek: true });
-  } else {
-    // portalpulsa (Jabber, tidak diubah): format resmi "STATUS NoHp", tanpa ref sama sekali.
-    const cfg = getProviderConfig(env, order.provider);
-    const template = "STATUS {target}";
-    const body = template
-      .replaceAll("{ref}", order.ref_id)
-      .replaceAll("{product}", order.product_code || "")
-      .replaceAll("{target}", order.target || "")
-      .replaceAll("{pin}", cfg.pin || "");
-    const expectTokens = [order.ref_id, order.target].filter(Boolean);
-    rawReply = await kirimJabberDenganCadangan(env, cfg, {
-      body,
-      expectTokens,
-      refSeparator: cfg.separator,
-      acceptAnyFromTarget: true,
-    });
-  }
+  const cfg = getProviderConfig(env, order.provider);
+
+  // OkeConnect: perintah cek status "CEK.{nomor tujuan}" (format dari pengguna:
+  // "Cek.085741114833"). Format bisa diganti tanpa ubah kode lewat variabel
+  // JABBER_CEK_TEMPLATE, mis. "CEK.R#{ref}". Placeholder: {ref} {product} {target} {pin}.
+  // portalpulsa: format resmi "STATUS NoHp" (lihat screenshot) — beda total,
+  // dan formatnya juga tidak pakai ref sama sekali (sama seperti transaksi).
+  const defaultTemplate = order.provider === "portalpulsa" ? "STATUS {target}" : "CEK.{target}";
+  const template = order.provider === "portalpulsa" ? defaultTemplate : env.JABBER_CEK_TEMPLATE || defaultTemplate;
+  const body = template
+    .replaceAll("{ref}", order.ref_id)
+    .replaceAll("{product}", order.product_code || "")
+    .replaceAll("{target}", order.target || "")
+    .replaceAll("{pin}", cfg.pin || "");
+  // Balasan diterima kalau memuat ref order ATAU nomor tujuan (format "CEK.NOMOR"
+  // belum tentu membalas dengan ref). Kalau template memuat {ref}, cukup ref.
+  const expectTokens = template.includes("{ref}") ? [order.ref_id] : [order.ref_id, order.target].filter(Boolean);
+  // Mode IP: OkeConnect selalu dicek lewat H2H (tanpa Jabber), termasuk order yang dibuat sebelum pindah.
+  const viaHttp = order.provider === "okeconnect" && (modeOkeconnect(env) === "http" || String(order.request_body || "").startsWith("H2H "));
+  const rawReply = viaHttp
+    ? await okeconnectTrx(env, { product: order.product_code, dest: order.target, refId: order.ref_id, cek: true })
+    : await kirimJabberDenganCadangan(env, cfg, {
+        body,
+        expectTokens,
+        refSeparator: cfg.separator,
+        acceptAnyFromTarget: order.provider === "portalpulsa",
+      });
 
   // Balasan "CEK.NOMOR"/"STATUS NoHp" berisi daftar transaksi ke nomor itu
   // (tanpa ref order). Order dicocokkan lewat ref (kalau ada, khusus
@@ -2492,7 +2474,9 @@ async function prosesPesanJabber(env, text) {
 function labelProviderDariJid(env, from, semuaCenter = {}) {
   const f = String(from || "").toLowerCase();
   const pp = [String(env.PORTALPULSA_TARGET || "trx@im.portalpulsa.com").toLowerCase(), ...(semuaCenter.portalpulsa?.centers || [])];
+  const oke = [String(env.JABBER_TARGET || "okeconnect@gojabber.com").toLowerCase(), ...(semuaCenter.okeconnect?.centers || [])];
   if (pp.includes(f)) return "portalpulsa";
+  if (oke.includes(f)) return "OkeConnect";
   return from || "?";
 }
 

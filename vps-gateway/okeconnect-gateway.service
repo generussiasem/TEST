@@ -1,0 +1,23 @@
+# /etc/systemd/system/okeconnect-gateway.service
+[Unit]
+Description=Gateway OkeConnect H2H (kasir-ppob)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=kasir
+WorkingDirectory=/opt/kasir-gateway
+EnvironmentFile=/opt/kasir-gateway/.env
+# --dns-result-order=ipv4first: IP yang didaftarkan ke OkeConnect biasanya IPv4, jangan sampai keluar lewat IPv6.
+ExecStart=/usr/bin/node --dns-result-order=ipv4first /opt/kasir-gateway/server.mjs
+Restart=always
+RestartSec=3
+# Pengerasan dasar
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target
