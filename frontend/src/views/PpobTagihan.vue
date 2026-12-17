@@ -74,14 +74,14 @@ const postpaidProducts = computed(() =>
 const cekOptions = computed(() => {
   const q = cekSearch.value.toLowerCase();
   return postpaidProducts.value
-    .filter((p) => p.code?.toUpperCase().startsWith("C"))
+    .filter((p) => /^\s*cek\b/i.test(p.name || ""))
     .filter((p) => !q || p.name.toLowerCase().includes(q) || p.code.toLowerCase().includes(q))
     .slice(0, 8);
 });
 const bayarOptions = computed(() => {
   const q = bayarSearch.value.toLowerCase();
   return postpaidProducts.value
-    .filter((p) => p.code?.toUpperCase().startsWith("B"))
+    .filter((p) => /^\s*bayar\b/i.test(p.name || ""))
     .filter((p) => !q || p.name.toLowerCase().includes(q) || p.code.toLowerCase().includes(q))
     .slice(0, 8);
 });
@@ -228,6 +228,65 @@ async function doCek() {
   } finally {
     cekLoading.value = false;
   }
+}
+
+// ---- Rincian hasil cek (format seperti aplikasi loket) ----
+// Balasan inquiry OkeConnect: "... SUKSES. SN: NAMA/TAG:34661/ADMIN:3000/TTAG:37661/TARIF:R1/... . Saldo ..."
+// atau "... GAGAL. Tagihan Sudah Terbayar. Saldo ...". Parsing murni untuk tampilan —
+// nominal yang dipakai untuk pencatatan tetap dibaca backend dari balasan pembayaran.
+const LABEL_RINCIAN = {
+  TAG: "Tagihan", ADMIN: "Admin", TARIF: "Tarif", DAYA: "Daya", JMLBLN: "Jumlah Bulan",
+  PERIODE: "Periode", MET: "Stand Meter", NAMA: "Nama", DENDA: "Denda", PEMAKAIAN: "Pemakaian",
+  PESERTA: "Peserta", "BIAYA ADMIN": "Biaya Admin", "TOTAL TAGIHAN": "Total Tagihan",
+  "JATUH TEMPO": "Jatuh Tempo", "ANGSURAN KE": "Angsuran Ke", "TAGIHAN KE": "Tagihan Ke",
+  "NOMOR PELANGGAN": "No. Pelanggan", "NOMOR OBJEK PAJAK": "NOP",
+};
+const KUNCI_UANG = new Set(["TAG", "ADMIN", "DENDA", "BIAYA ADMIN", "TOTAL TAGIHAN", "TAGIHAN", "RP"]);
+const KUNCI_SEMBUNYI = new Set(["TTAG", "TOTALTAG", "TOTAL BAYAR", "REFF", "NOMOR REFERENSI"]);
+
+function angkaRp(v) {
+  const n = parseInt(String(v).replace(/[^\d]/g, ""), 10);
+  return Number.isFinite(n) ? n : null;
+}
+
+const rincianCek = computed(() => {
+  const reply = String(cekResult.value?.reply || "");
+  if (!reply) return null;
+  const gagal = /gagal|ditolak|dibatalkan|\bsalah\b|\berror\b|invalid/i.test(reply);
+  const sukses = !gagal && /\bsukses\b|\bberhasil\b/i.test(reply);
+  if (!sukses) {
+    const alasan = reply.match(/GAGAL\.\s*([\s\S]*?)\.?\s*Saldo\b/i)?.[1]?.trim();
+    return { sukses: false, alasan: alasan || reply.trim() };
+  }
+  const sn = (reply.match(/SUKSES\.\s*SN:\s*([\s\S]*?)\.?\s*Saldo\b/i)?.[1] || "").replace(/\s+/g, " ").trim();
+  const rows = [];
+  let total = null;
+  sn.split("/").forEach((seg, i) => {
+    const t = seg.trim();
+    if (!t) return;
+    const k = t.indexOf(":");
+    if (k < 0) {
+      if (i === 0) rows.push({ label: "Nama", value: t });
+      else if (/^RP\d+$/i.test(t) && total == null) total = angkaRp(t);
+      return;
+    }
+    const key = t.slice(0, k).trim().toUpperCase();
+    const val = t.slice(k + 1).trim();
+    if (key === "TTAG" || key === "TOTALTAG") total = angkaRp(val);
+    else if (key === "TOTAL BAYAR" && total == null) total = angkaRp(val);
+    if (KUNCI_SEMBUNYI.has(key) || !val) return;
+    const label = LABEL_RINCIAN[key] || key.charAt(0) + key.slice(1).toLowerCase();
+    rows.push({ label, value: KUNCI_UANG.has(key) && angkaRp(val) != null ? rupiah(angkaRp(val)) : val });
+  });
+  return { sukses: true, rows, total, sn };
+});
+
+function batalCek() {
+  cekResult.value = null;
+}
+function lanjutBayarDariCek() {
+  document.getElementById("kartu-bayar")?.scrollIntoView({ behavior: "smooth", block: "start" });
+  if (bayarCode.value && target.value) mulaiBayar();
 }
 
 function mulaiBayar() {
@@ -492,10 +551,31 @@ onMounted(load);
         </div>
         <button class="btn ghost" :disabled="cekLoading" @click="doCek">{{ cekLoading ? "Mengecek…" : "Cek Tagihan" }}</button>
 
-        <div v-if="cekResult" class="ok-box" style="margin-top: 14px; white-space: pre-wrap">{{ cekResult.reply }}</div>
+        <div v-if="cekResult && rincianCek" class="card" style="margin-top: 14px; padding: 16px">
+          <h3 style="margin-bottom: 12px">Rincian Transaksi</h3>
+          <div v-if="!rincianCek.sukses" class="error-box" style="margin-bottom: 0">{{ rincianCek.alasan }}</div>
+          <template v-else>
+            <div class="rincian-baris"><span class="muted">Pilihan</span><strong>{{ cekResult.product?.name || cekCode }}</strong></div>
+            <div class="rincian-baris"><span class="muted">ID Pelanggan</span><strong class="num">{{ target }}</strong></div>
+            <div v-for="r in rincianCek.rows" :key="r.label + r.value" class="rincian-baris"><span class="muted">{{ r.label }}</span><span>{{ r.value }}</span></div>
+            <details style="margin-top: 6px">
+              <summary class="muted" style="font-size: 12.5px; cursor: pointer">Serial Number (asli)</summary>
+              <div class="num" style="font-size: 12.5px; word-break: break-all; margin-top: 4px">{{ rincianCek.sn }}</div>
+            </details>
+            <div style="border-top: 1px dashed var(--line); margin: 12px 0"></div>
+            <div style="display: flex; justify-content: space-between; align-items: baseline">
+              <strong>Total Tagihan</strong>
+              <strong class="num" style="font-size: 20px">{{ rincianCek.total != null ? rupiah(rincianCek.total) : "—" }}</strong>
+            </div>
+            <div style="display: flex; gap: 8px; margin-top: 14px">
+              <button class="btn ghost" style="flex: 1; justify-content: center" @click="batalCek">Batal</button>
+              <button class="btn" style="flex: 1; justify-content: center" @click="lanjutBayarDariCek">Bayar</button>
+            </div>
+          </template>
+        </div>
       </div>
 
-      <div class="card">
+      <div class="card" id="kartu-bayar">
         <h3 style="margin-bottom: 4px">2. Bayar</h3>
         <p class="muted" style="font-size: 13px; margin-bottom: 12px">Pastikan nominal di atas sudah dikonfirmasi ke pelanggan sebelum lanjut.</p>
         <div class="field" style="position: relative">
@@ -734,4 +814,6 @@ onMounted(load);
     display: block !important;
   }
 }
+.rincian-baris { display: flex; justify-content: space-between; gap: 16px; padding: 5px 0; font-size: 14px; }
+.rincian-baris > :last-child { text-align: right; word-break: break-word; }
 </style>

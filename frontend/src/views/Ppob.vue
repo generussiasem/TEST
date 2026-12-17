@@ -580,7 +580,7 @@ onMounted(() => {
     <div class="page-head">
       <div>
         <h1>Pulsa &amp; PPOB</h1>
-        <p>Order dikirim ke OkeConnect lewat Jabber — bisa antre beberapa produk sekaligus</p>
+        <p>Order OkeConnect dikirim lewat gateway H2H (portalpulsa lewat Jabber) — bisa antre beberapa produk sekaligus</p>
       </div>
       <div v-if="relay && relay.configured" class="muted" style="font-size: 12.5px; text-align: right">
         <span v-if="relay.online" style="color: var(--till-deep)">● Relay online</span>

@@ -6,9 +6,8 @@
 // gateway di VPS (header X-Gateway-Key), dan gateway yang menembak
 // https://h2h.okeconnect.com. memberID/PIN/password H2H hanya ada di VPS.
 //
-// Mode (variabel OKECONNECT_MODE): "http" | "jabber". Kalau kosong: "http" bila
-// OKECONNECT_GATEWAY_URL terisi, selain itu "jabber" (perilaku lama) — jadi
-// deploy ini aman sebelum VPS siap.
+// OkeConnect SELALU lewat gateway (H2H). Jalur Jabber OkeConnect sudah dihapus;
+// jalur Jabber hanya tersisa untuk portalpulsa (tidak diubah).
 //
 // Format jawaban H2H sengaja DISERAGAMKAN ke format balasan Jabber supaya semua
 // logika lama (detectPpobStatus, cocokkanBalasanCek, prosesPesanJabber) tetap
@@ -16,37 +15,14 @@
 // dan pada balasan "R#1733..." dikembalikan menjadi "R#TX1733...".
 // ---------------------------------------------------------------------------
 
-export function modeOkeconnect(env) {
-  const m = String(env.OKECONNECT_MODE || "").trim().toLowerCase();
-  if (m === "http" || m === "jabber") return m;
-  return env.OKECONNECT_GATEWAY_URL ? "http" : "jabber";
-}
-
 export function assertGatewayLengkap(env) {
   const kurang = ["OKECONNECT_GATEWAY_URL", "OKECONNECT_GATEWAY_KEY"].filter((k) => !env[k]);
   if (kurang.length) {
     throw new Error(
-      `Metode IP OkeConnect belum lengkap — variabel berikut masih kosong: ${kurang.join(", ")}. ` +
+      `Gateway OkeConnect belum lengkap — variabel berikut masih kosong: ${kurang.join(", ")}. ` +
         `Isi lewat Cloudflare Settings > Variables and Secrets (lihat vps-gateway/README.md).`
     );
   }
-}
-
-/**
- * Jalur kirim OkeConnect untuk satu kebutuhan: "http" (gateway VPS) atau "jabber".
- * Tagihan PASCABAYAR tetap lewat Jabber: format H2H pascabayar tidak ada di
- * dokumentasi yang dipakai, jadi tidak ditebak (salah format = salah bayar tagihan).
- */
-export function jalurOkeconnect(env, { pasca = false } = {}) {
-  if (modeOkeconnect(env) !== "http") return "jabber";
-  if (!pasca) return "http";
-  if (!env.JABBER_JID || !env.JABBER_PASSWORD || !env.JABBER_PIN) {
-    throw new Error(
-      "Tagihan pascabayar OkeConnect belum bisa lewat metode IP (format H2H pascabayar tidak ada di dokumentasi). " +
-        "Isi JABBER_JID, JABBER_PASSWORD, dan JABBER_PIN agar pascabayar tetap memakai Jabber, atau minta format H2H pascabayar ke CS OkeConnect."
-    );
-  }
-  return "jabber";
 }
 
 /** "TX1733000000000" -> "1733000000000" (refID H2H berupa angka). */
@@ -132,7 +108,7 @@ export async function okeconnectTrx(env, { product, dest, refId, qty = null, cek
 /** Untuk kartu status di menu: mode, kesehatan gateway, dan IP publik VPS (untuk didaftarkan ke OkeConnect). */
 export async function statusGatewayOkeconnect(env) {
   const hasil = {
-    mode: modeOkeconnect(env),
+    mode: "http",
     gatewayDiatur: !!(env.OKECONNECT_GATEWAY_URL && env.OKECONNECT_GATEWAY_KEY),
     callbackDiatur: !!env.OKECONNECT_CALLBACK_SECRET,
     gatewayHost: null,
