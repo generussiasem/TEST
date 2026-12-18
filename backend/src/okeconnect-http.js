@@ -1,71 +1,39 @@
 // ---------------------------------------------------------------------------
-// OKECONNECT VIA IP (H2H) — lewat GATEWAY di VPS (lihat folder vps-gateway/).
+// OKECONNECT VIA IP (H2H) — SELURUHNYA lewat GATEWAY di VPS (folder vps-gateway/).
+// OkeConnect TIDAK memakai Jabber sama sekali (prabayar, saldo, cek status, tagihan).
+// Jabber di Worker hanya tersisa untuk portalpulsa.
 //
 // OkeConnect "Transaksi via IP" hanya menerima permintaan dari IP terdaftar,
 // sedangkan Cloudflare Worker tidak punya IP keluar tetap. Jadi Worker memanggil
 // gateway di VPS (header X-Gateway-Key), dan gateway yang menembak
 // https://h2h.okeconnect.com. memberID/PIN/password H2H hanya ada di VPS.
 //
-// Mode (variabel OKECONNECT_MODE): "http" | "jabber". Kalau kosong: "http" bila
-// OKECONNECT_GATEWAY_URL terisi, selain itu "jabber" (perilaku lama) — jadi
-// deploy ini aman sebelum VPS siap.
+// Semua perintah memakai endpoint /trx yang sama; yang membedakan adalah KODE
+// PRODUK di katalog: prabayar (S5, T10, PLN20 ...), cek tagihan (CPLA, CPAM225,
+// CBPJS ...), dan bayar tagihan (BPLA, BPAM225, BBPJS ...). Kode cek dan bayar
+// adalah dua baris produk terpisah di daftar produk, jadi tidak ada tabel
+// pasangan yang perlu dipelihara di sini.
 //
-// Format jawaban H2H sengaja DISERAGAMKAN ke format balasan Jabber supaya semua
-// logika lama (detectPpobStatus, cocokkanBalasanCek, prosesPesanJabber) tetap
-// jalan: refID dikirim ke OkeConnect sebagai ANGKA saja ("TX1733..." -> 1733...),
-// dan pada balasan "R#1733..." dikembalikan menjadi "R#TX1733...".
+// refID dikirim apa adanya ("TX1733…", "CEK1733…") — contoh resmi OkeConnect
+// memang berisi huruf (R#CEK249588, R#PAY224173).
 // ---------------------------------------------------------------------------
-
-export function modeOkeconnect(env) {
-  const m = String(env.OKECONNECT_MODE || "").trim().toLowerCase();
-  if (m === "http" || m === "jabber") return m;
-  return env.OKECONNECT_GATEWAY_URL ? "http" : "jabber";
-}
 
 export function assertGatewayLengkap(env) {
   const kurang = ["OKECONNECT_GATEWAY_URL", "OKECONNECT_GATEWAY_KEY"].filter((k) => !env[k]);
   if (kurang.length) {
     throw new Error(
-      `Metode IP OkeConnect belum lengkap — variabel berikut masih kosong: ${kurang.join(", ")}. ` +
+      `OkeConnect (metode IP) belum lengkap — variabel berikut masih kosong: ${kurang.join(", ")}. ` +
         `Isi lewat Cloudflare Settings > Variables and Secrets (lihat vps-gateway/README.md).`
     );
   }
 }
 
-/**
- * Jalur kirim OkeConnect untuk satu kebutuhan: "http" (gateway VPS) atau "jabber".
- *
- * Di mode IP, OkeConnect TIDAK PERNAH jatuh ke Jabber — termasuk tagihan pascabayar
- * (listrik, PDAM, dst.). Format H2H pascabayar belum ada di dokumentasi yang kami
- * pegang (hanya saldo, transaksi, cek status, callback), dan perintah pascabayar
- * lewat Jabber pun tercatat belum dikonfirmasi CS. Salah format = salah bayar tagihan,
- * jadi pascabayar sengaja berhenti dengan pesan jelas sampai formatnya dipastikan,
- * bukan menebak. (Jabber di Worker tetap dipakai portalpulsa — itu tidak berubah.)
- */
-export const PESAN_PASCA_BELUM_ADA =
-  "Tagihan pascabayar OkeConnect (listrik/PDAM/dll.) lewat metode IP belum bisa dipakai: format H2H pascabayar belum ada di dokumentasi. " +
-  "Minta dokumentasi H2H bagian pascabayar/tagihan ke CS OkeConnect (cara cek tagihan, cara bayar, dan format refID-nya), lalu format itu akan dipasang.";
-
-export function jalurOkeconnect(env, { pasca = false } = {}) {
-  if (modeOkeconnect(env) !== "http") return "jabber";
-  if (pasca) throw new Error(PESAN_PASCA_BELUM_ADA);
-  return "http";
-}
-
-/** "TX1733000000000" -> "1733000000000" (refID H2H berupa angka). */
-export function refIdKeHttp(refId) {
-  const m = String(refId ?? "").match(/(\d{6,20})$/);
-  if (!m) throw new Error(`Ref ID "${refId}" tidak bisa dijadikan refID angka untuk H2H OkeConnect`);
-  return m[1];
-}
-
-/** Rapikan jawaban H2H (HTML polos) dan kembalikan R#angka -> R#TX<angka> agar cocok dengan ref_id kita. */
+/** Rapikan jawaban H2H (HTML polos) menjadi teks biasa. */
 export function normalisasiBalasanOke(text) {
   return String(text ?? "")
     .replace(/<br\s*\/?>/gi, "\n")
     .replace(/<[^>]*>/g, " ")
     .replace(/&nbsp;/g, " ")
-    .replace(/R#(\d{12,14})\b/g, "R#TX$1")
     .replace(/[ \t]+/g, " ")
     .replace(/\s*\n\s*/g, "\n")
     .trim();
@@ -137,18 +105,41 @@ export async function okeconnectSaldo(env) {
   return ambilTeks(await panggilGateway(env, "/okeconnect/saldo"));
 }
 
-/** Transaksi prabayar (cek=false) atau cek status (cek=true, parameter check=1). */
+/** Satu permintaan /trx: transaksi/cek tagihan/bayar tagihan (cek=false) atau cek status (cek=true, check=1). */
 export async function okeconnectTrx(env, { product, dest, refId, qty = null, cek = false }) {
-  const body = { product, dest, refID: refIdKeHttp(refId) };
+  const body = { product, dest, refID: String(refId) };
   if (qty) body.qty = qty;
   if (cek) body.check = true;
   return ambilTeks(await panggilGateway(env, "/okeconnect/trx", body));
 }
 
-/** Untuk kartu status di menu: mode, kesehatan gateway, dan IP publik VPS (untuk didaftarkan ke OkeConnect). */
+/** Balasan sudah final (berhasil/gagal)? "akan diproses", "Menunggu Jawaban", "TIDAK ADA transaksi" = belum. */
+export function balasanFinal(text) {
+  return /\bSUKSES\b|\bGAGAL\b|status\s+(sukses|gagal)\b/i.test(String(text || ""));
+}
+
+const tidur = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/**
+ * Untuk CEK TAGIHAN: kirim permintaan; kalau jawaban langsungnya belum final (hasil cek biasanya
+ * menyusul), tanyakan lewat cek status (check=1) tiap beberapa detik sampai final atau waktu habis.
+ * @returns {{reply: string, final: boolean}}
+ */
+export async function okeconnectTrxSampaiFinal(env, { product, dest, refId }) {
+  const jeda = Number(env.OKECONNECT_CEK_JEDA_MS) || 2500;
+  let reply = await okeconnectTrx(env, { product, dest, refId });
+  if (balasanFinal(reply)) return { reply, final: true };
+  for (let i = 0; i < 8; i++) {
+    await tidur(jeda);
+    reply = await okeconnectTrx(env, { product, dest, refId, cek: true });
+    if (balasanFinal(reply)) return { reply, final: true };
+  }
+  return { reply, final: false };
+}
+
+/** Untuk kartu status di menu: kesehatan gateway dan IP publik VPS (untuk didaftarkan ke OkeConnect). */
 export async function statusGatewayOkeconnect(env) {
   const hasil = {
-    mode: modeOkeconnect(env),
     gatewayDiatur: !!(env.OKECONNECT_GATEWAY_URL && env.OKECONNECT_GATEWAY_KEY),
     callbackDiatur: !!env.OKECONNECT_CALLBACK_SECRET,
     gatewayHost: null,

@@ -1,7 +1,7 @@
 import { sendJabberCommand } from "./jabber.js";
 import { getOpenShiftId } from "./debt.js";
 import { klaimSekali } from "./anti-dobel.js";
-import { jalurOkeconnect, assertGatewayLengkap, okeconnectTrx, okeconnectSaldo, refIdKeHttp } from "./okeconnect-http.js";
+import { assertGatewayLengkap, okeconnectTrx, okeconnectTrxSampaiFinal, okeconnectSaldo } from "./okeconnect-http.js";
 import { rencanaPakaiTitipan, stmtsPakaiTitipan } from "./debt.js";
 
 // ---------------------------------------------------------------------------
@@ -286,8 +286,9 @@ export function tentukanHargaEditManual({ existing, costBaru, sellBaru }, pengat
 }
 
 // ---------------------------------------------------------------------------
-// Konfigurasi provider PPOB (jalur Jabber). Dua provider didukung: OkeConnect
-// (lengkap, punya price list) dan portalpulsa (tanpa price list — modal baru
+// Konfigurasi provider PPOB. Dua provider didukung: OkeConnect (lengkap, punya
+// price list; SELURUHNYA lewat IP/H2H via gateway VPS, tanpa Jabber — lihat
+// okeconnect-http.js) dan portalpulsa (jalur Jabber, tanpa price list — modal baru
 // diketahui dari balasan tiap transaksi, lihat usesDynamicCost di bawah).
 // Dipilih per-produk lewat kolom products.provider.
 export function getProviderConfig(env, provider) {
@@ -295,10 +296,8 @@ export function getProviderConfig(env, provider) {
     return {
       provider: "portalpulsa",
       // Fallback ke JABBER_JID/JABBER_PASSWORD kalau PORTALPULSA_JID/PASSWORD
-      // tidak diisi — dipakai kalau JID Jabber yang sama didaftarkan ke semua
-      // provider (kasus Anda: ysudarto@jabb.im dipakai di OkeConnect &
-      // portalpulsa). Isi PORTALPULSA_JID/PASSWORD eksplisit HANYA kalau nanti
-      // mau pakai akun Jabber yang berbeda utk portalpulsa.
+      // tidak diisi. Isi PORTALPULSA_JID/PASSWORD eksplisit kalau akun Jabber
+      // portalpulsa berbeda.
       jid: env.PORTALPULSA_JID || env.JABBER_JID,
       password: env.PORTALPULSA_PASSWORD || env.JABBER_PASSWORD,
       pin: env.PORTALPULSA_PIN,
@@ -325,26 +324,9 @@ export function getProviderConfig(env, provider) {
       },
     };
   }
-  // Perilaku lama tidak berubah — cek maupun bayar pascabayar sama-sama pakai
-  // suffix "A" di belakang R#{refId}, BELUM dikonfirmasi CS OkeConnect, lihat
-  // catatan lama di bawah.
-  return {
-    provider: "okeconnect",
-    jid: env.JABBER_JID,
-    password: env.JABBER_PASSWORD,
-    pin: env.JABBER_PIN,
-    target: env.JABBER_TARGET || "okeconnect@gojabber.com",
-    separator: ".",
-    buildPrabayarBody(productCode, target, pin, refId) {
-      return `${productCode}.${target}.${pin}.R#${refId}`;
-    },
-    buildPascaCekBody(productCode, target, pin, refId) {
-      return `${productCode}.${target}.${pin}.R#${refId}A`;
-    },
-    buildPascaBayarBody(productCode, target, pin, refId) {
-      return `${productCode}.${target}.${pin}.R#${refId}A`;
-    },
-  };
+  // OkeConnect TIDAK punya konfigurasi Jabber: semua perintahnya (prabayar, saldo, cek
+  // status, cek & bayar tagihan) lewat gateway IP. Tidak ada jid/pin/target di sini.
+  return { provider: "okeconnect" };
 }
 
 // ---------------------------------------------------------------------------
@@ -354,7 +336,7 @@ export function getProviderConfig(env, provider) {
 // (ack pun tidak) dalam N detik, atau pesan dipantulkan server (BOUNCE), perintah
 // yang SAMA langsung dikirim ke Center 2, dst. Daftar disimpan di app_state
 // (kunci "jabber_centers", diatur lewat menu "Center Jabber"); kalau kosong,
-// dipakai target dari variabel JABBER_TARGET / PORTALPULSA_TARGET seperti dulu.
+// dipakai target dari variabel PORTALPULSA_TARGET.
 //
 // RESIKO YANG DISADARI: "tidak ada balasan" tidak 100% membuktikan perintah tidak
 // diproses (center bisa saja lambat). OkeConnect memakai ref id R#... yang sama
@@ -367,7 +349,7 @@ export const JABBER_CENTERS_KEY = "jabber_centers";
 export const JABBER_PINDAH_KEY = "jabber_center_terakhir_pindah";
 export const BATAS_JUMLAH_CENTER = 5;
 export const NO_REPLY_DETIK = { min: 5, max: 20, bawaan: 12 };
-const PROVIDER_CENTER = ["okeconnect", "portalpulsa"];
+const PROVIDER_CENTER = ["portalpulsa"]; // OkeConnect tidak memakai Jabber
 
 function jepitDetik(v) {
   const n = Math.round(Number(v));
@@ -409,7 +391,7 @@ export async function bacaSemuaCenter(env) {
 
 /** Daftar center efektif satu provider: yang disimpan di menu, atau (kalau kosong) target dari env. */
 export async function getCenterJabber(env, provider) {
-  if (!PROVIDER_CENTER.includes(provider)) throw new Error('Provider harus "okeconnect" atau "portalpulsa".');
+  if (!PROVIDER_CENTER.includes(provider)) throw new Error('Center Jabber hanya untuk provider "portalpulsa" (OkeConnect memakai jalur IP).');
   const bawaan = getProviderConfig(env, provider).target || "";
   const semua = await bacaSemuaCenter(env);
   const s = semua[provider] || {};
@@ -424,7 +406,7 @@ export async function getCenterJabber(env, provider) {
 }
 
 export async function setCenterJabber(env, provider, { centers, timeoutDetik }) {
-  if (!PROVIDER_CENTER.includes(provider)) throw new Error('Provider harus "okeconnect" atau "portalpulsa".');
+  if (!PROVIDER_CENTER.includes(provider)) throw new Error('Center Jabber hanya untuk provider "portalpulsa" (OkeConnect memakai jalur IP).');
   const baru = normalisasiCenters(centers, timeoutDetik);
   const semua = await bacaSemuaCenter(env);
   semua[provider] = baru;
@@ -465,6 +447,9 @@ async function catatPindahCenter(env, provider, dari, ke, alasan) {
  * @param {Object} [opt.info] - diisi { centerDipakai, gagal:[{center, alasan}] } buat pemanggil
  */
 export async function kirimJabberDenganCadangan(env, cfg, params, { cadangan = true, info = null } = {}) {
+  // Pengaman: OkeConnect sudah total lewat IP. Kalau ada kode yang tersasar memanggil Jabber
+  // untuk OkeConnect, berhenti keras daripada diam-diam mengirim lewat jalur yang sudah dihapus.
+  if (cfg.provider !== "portalpulsa") throw new Error(`Provider "${cfg.provider}" tidak memakai Jabber (OkeConnect = jalur IP).`);
   let centers = [cfg.target].filter(Boolean);
   let timeoutDetik = NO_REPLY_DETIK.bawaan;
   try {
@@ -513,7 +498,7 @@ export async function kirimJabberDenganCadangan(env, cfg, params, { cadangan = t
 
 /** Uji satu center: kirim perintah cek saldo (tidak memotong saldo) HANYA ke center itu. */
 export async function tesCenterJabber(env, provider, center) {
-  if (!PROVIDER_CENTER.includes(provider)) throw new Error('Provider harus "okeconnect" atau "portalpulsa".');
+  if (!PROVIDER_CENTER.includes(provider)) throw new Error('Center Jabber hanya untuk provider "portalpulsa" (OkeConnect memakai jalur IP).');
   const to = normalisasiJidCenter(center);
   const cfg = getProviderConfig(env, provider);
   assertCfgComplete({ ...cfg, target: to });
@@ -971,10 +956,8 @@ export function extractTokenCode(reply) {
 // dikonfigurasi"), bukan diam-diam mengirim literal string "undefined" ke
 // server lalu bingung kenapa selalu gagal/timeout tanpa penjelasan.
 export function assertCfgComplete(cfg) {
-  const envNames =
-    cfg.provider === "portalpulsa"
-      ? { jid: "PORTALPULSA_JID (atau JABBER_JID sbg fallback)", password: "PORTALPULSA_PASSWORD (atau JABBER_PASSWORD sbg fallback)", pin: "PORTALPULSA_PIN", target: "PORTALPULSA_TARGET" }
-      : { jid: "JABBER_JID", password: "JABBER_PASSWORD", pin: "JABBER_PIN", target: "JABBER_TARGET" };
+  if (cfg.provider !== "portalpulsa") throw new Error(`Provider "${cfg.provider}" tidak memakai Jabber (OkeConnect = jalur IP).`);
+  const envNames = { jid: "PORTALPULSA_JID (atau JABBER_JID sbg fallback)", password: "PORTALPULSA_PASSWORD (atau JABBER_PASSWORD sbg fallback)", pin: "PORTALPULSA_PIN", target: "PORTALPULSA_TARGET" };
   const missing = ["jid", "password", "pin", "target"].filter((k) => !cfg[k]);
   if (missing.length) {
     throw new Error(
@@ -985,41 +968,34 @@ export function assertCfgComplete(cfg) {
   }
 }
 
-/** Kirim command "Cek" (cek tagihan/cek nama pelanggan) — TIDAK memotong saldo
- * dan TIDAK memengaruhi laporan keuangan, tapi tetap DISIMPAN ke ppob_orders
- * (status 'cek') supaya balasannya bisa dilihat lagi lain waktu. */
+/** Cek tagihan pascabayar (listrik/PDAM/BPJS/dst.) lewat IP — TIDAK memotong saldo dan TIDAK
+ * memengaruhi laporan keuangan, tapi tetap DISIMPAN ke ppob_orders (status 'cek') supaya
+ * balasannya bisa dilihat lagi lain waktu. productCode = kode produk CEK (mis. CPLA, CPAM225),
+ * bukan kode bayar. Hasil cek biasanya menyusul setelah jawaban "akan diproses", jadi dilakukan
+ * cek status berkala sampai final (okeconnectTrxSampaiFinal); kalau tetap belum final,
+ * balasan terakhir disimpan dan callback OkeConnect yang melengkapinya. */
 export async function cekTagihan(env, { productCode, target }) {
-  // Fitur ini khusus OkeConnect (portalpulsa belum dukung pascabayar, lihat
-  // placePpobOrder) — difilter eksplisit supaya tidak ambigu kalau kode
-  // tagihan kebetulan sama dgn kode produk portalpulsa.
   const product = await env.DB.prepare("SELECT * FROM products WHERE code = ? AND provider = 'okeconnect'")
     .bind(productCode)
     .first();
   if (!product) {
     throw new Error(`Kode produk "${productCode}" tidak ditemukan.`);
   }
-  const cfg = getProviderConfig(env, product.provider);
-  // Mode IP: cek tagihan hanya untuk pascabayar (dikirim lewat Jabber). Produk prabayar
-  // TIDAK boleh lewat sini — perintah prabayar = transaksi sungguhan, bukan cek.
-  if (jalurOkeconnect(env, { pasca: isPostpaid(product) }) === "http") {
+  // Produk prabayar TIDAK boleh lewat sini — mengirimnya = transaksi sungguhan, bukan cek.
+  if (!isPostpaid(product)) {
     throw new Error("Cek tagihan hanya untuk produk pascabayar (tagihan/PDAM). Produk prabayar dibeli lewat menu order.");
   }
-  assertCfgComplete(cfg);
+  assertGatewayLengkap(env);
   const refId = "CEK" + Date.now();
-  // Perilaku lama tidak berubah (suffix "A" kalau kategori pascabayar).
-  const body = isPostpaid(product)
-    ? cfg.buildPascaCekBody(productCode, target, cfg.pin, refId)
-    : cfg.buildPrabayarBody(productCode, target, cfg.pin, refId);
+  // Ringkasan permintaan TANPA kredensial (memberID/PIN/password ada di VPS).
+  const body = `H2H product=${productCode}&dest=${target}&refID=${refId}`;
 
   let reply = null;
+  let final = true;
   try {
-    reply = await kirimJabberDenganCadangan(env, cfg, {
-      body,
-      refSeparator: cfg.separator,
-      acceptAnyFromTarget: cfg.provider === "portalpulsa",
-    });
+    ({ reply, final } = await okeconnectTrxSampaiFinal(env, { product: productCode, dest: target, refId }));
   } catch (err) {
-    console.error("Jabber gagal untuk cek", refId, ":", err.message, err.stack);
+    console.error("Cek tagihan gagal", refId, ":", err.message);
     reply = "ERROR: " + err.message;
   }
 
@@ -1027,10 +1003,10 @@ export async function cekTagihan(env, { productCode, target }) {
     `INSERT INTO ppob_orders (ref_id, telegram_chat_id, product_code, target, cost_price, sell_price, wallet_id, status, raw_reply, provider, request_body)
      VALUES (?, '', ?, ?, 0, 0, NULL, 'cek', ?, ?, ?)`
   )
-    .bind(refId, productCode, target, reply, cfg.provider, body)
+    .bind(refId, productCode, target, reply, product.provider, body)
     .run();
 
-  return { refId, reply, product };
+  return { refId, reply, product, final };
 }
 
 /**
@@ -1105,10 +1081,9 @@ export async function placePpobOrder(env, { productCode, target, paidMethod = "t
   }
 
   const cfg = getProviderConfig(env, product.provider);
-  // OkeConnect prabayar lewat metode IP (gateway VPS) bila diaktifkan; pascabayar &
-  // portalpulsa tetap Jabber. jalurOkeconnect melempar error jelas kalau pascabayar
-  // butuh Jabber tapi kredensialnya belum diisi.
-  const lewatHttp = cfg.provider === "okeconnect" && jalurOkeconnect(env, { pasca: isPostpaid(product) }) === "http";
+  // OkeConnect (prabayar DAN pascabayar) seluruhnya lewat IP (gateway VPS); hanya
+  // portalpulsa yang memakai Jabber.
+  const lewatHttp = cfg.provider === "okeconnect";
   if (lewatHttp) assertGatewayLengkap(env);
   else assertCfgComplete(cfg);
   const wallet = await env.DB.prepare(
@@ -1135,10 +1110,9 @@ export async function placePpobOrder(env, { productCode, target, paidMethod = "t
 
   const refId = "TX" + Date.now();
 
-  // OkeConnect: pulsa/kuota/token prabayar pakai R#{ID} biasa, tagihan
-  // pascabayar (listrik, PDAM, BPJS) pakai R#{ID}A (suffix "A") — CATATAN:
-  // asumsi berdasarkan pola kategori, BELUM dikonfirmasi CS OkeConnect,
-  // wajib dites dulu dengan transaksi kecil.
+  // OkeConnect (lewat IP): prabayar dan BAYAR tagihan sama-sama /trx dengan kode produknya
+  // (mis. S5, BPLA); refID baru tiap transaksi (berbeda dari refID cek tagihan, mengikuti
+  // contoh resmi: R#CEK224173 lalu R#PAY224173). Tidak ada lagi sufiks "A" ala Jabber.
   // Token PLN portalpulsa punya format sendiri ("kode idpel NoHP PIN"): dicek &
   // dirakit SEBELUM menyimpan/mengirim apa pun, jadi kalau No. HP belum ada,
   // errornya jelas dan tidak ada perintah salah format yang terkirim.
@@ -1148,7 +1122,7 @@ export async function placePpobOrder(env, { productCode, target, paidMethod = "t
   if (lewatHttp) {
     // Ringkasan permintaan H2H TANPA kredensial (memberID/PIN/password ada di VPS).
     // Awalan "H2H " dipakai recheckOrder untuk tahu order ini dikirim lewat jalur IP.
-    body = `H2H product=${productCode}&dest=${target}&refID=${refIdKeHttp(refId)}`;
+    body = `H2H product=${productCode}&dest=${target}&refID=${refId}`;
   } else if (isPostpaid(product)) {
     body = cfg.buildPascaBayarBody(productCode, target, cfg.pin, refId);
   } else if (cfg.provider === "portalpulsa" && isTokenPlnPortalpulsa(productCode, (pln = await getPengaturanTokenPln(env)))) {
@@ -1834,7 +1808,7 @@ const SARING_FEED_CEK_SALDO = (teks) => /^\s*'?S\s/i.test(teks) || /^\s*Sisa sal
 
 export async function checkDistributorBalance(env, provider = "okeconnect", opts = {}) {
   const cfg = getProviderConfig(env, provider);
-  const lewatHttp = cfg.provider === "okeconnect" && jalurOkeconnect(env) === "http";
+  const lewatHttp = cfg.provider === "okeconnect";
   if (lewatHttp) assertGatewayLengkap(env);
   else assertCfgComplete(cfg);
 

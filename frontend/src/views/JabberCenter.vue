@@ -5,13 +5,11 @@ import { api } from "../api.js";
 // Urutan center = prioritas. Center 1 dicoba dulu; kalau tidak ada balasan sama sekali
 // dalam N detik (atau pesan dipantulkan server), perintah yang sama dikirim ke Center 2, dst.
 const PROVIDERS = [
-  { key: "okeconnect", label: "OkeConnect", contoh: "center@mitra.orderkuota.com / okeconnect@gojabber.com" },
   { key: "portalpulsa", label: "Portalpulsa", contoh: "trx@im.portalpulsa.com / portalpulsa.trx@jabbim.com" },
 ];
 
 const batas = ref({ jumlah: 5, detik: { min: 5, max: 20, bawaan: 12 } });
 const form = ref({
-  okeconnect: { centers: ["", ""], timeoutDetik: 12, bawaan: "", tersimpan: false },
   portalpulsa: { centers: ["", ""], timeoutDetik: 12, bawaan: "", tersimpan: false },
 });
 const terakhirPindah = ref(null);
@@ -128,10 +126,8 @@ onMounted(() => {
       <div v-if="gwError" class="error-box">{{ gwError }}</div>
       <div v-if="gw">
         <p style="margin: 0 0 6px">
-          Saat ini:
-          <b v-if="gw.mode === 'http'">IP / H2H lewat VPS</b>
-          <b v-else>Jabber</b>
-          <span class="muted" v-if="gw.mode !== 'http'"> — isi <code>OKECONNECT_GATEWAY_URL</code> &amp; <code>OKECONNECT_GATEWAY_KEY</code> di Worker untuk pindah ke metode IP.</span>
+          OkeConnect memakai <b>IP / H2H lewat VPS</b> (prabayar, saldo, cek status, dan tagihan). Tanpa Jabber.
+          <span class="muted" v-if="!gw.gatewayDiatur"> — isi <code>OKECONNECT_GATEWAY_URL</code> &amp; <code>OKECONNECT_GATEWAY_KEY</code> di Worker agar aktif.</span>
         </p>
         <template v-if="gw.gatewayDiatur">
           <p style="margin: 0 0 4px">
@@ -148,8 +144,8 @@ onMounted(() => {
           <code>{{ apiBase }}/callback/okeconnect/&lt;OKECONNECT_CALLBACK_SECRET&gt;</code>
           <span :style="{ color: gw.callbackDiatur ? '#15803d' : '#b91c1c' }"> ({{ gw.callbackDiatur ? "rahasia sudah diatur" : "rahasia belum diatur" }})</span>
         </p>
-        <p class="muted" style="margin: 6px 0 0" v-if="gw.mode === 'http'">
-          Di mode IP, OkeConnect tidak memakai Jabber sama sekali (center OkeConnect di bawah tidak dipakai). Portalpulsa tetap memakai Jabber. Tagihan pascabayar OkeConnect menunggu format H2H dari CS.
+        <p class="muted" style="margin: 6px 0 0">
+          Daftar center Jabber di bawah hanya untuk <b>portalpulsa</b>.
         </p>
       </div>
       <button class="btn ghost" type="button" style="margin-top: 8px" :disabled="gwMemuat" @click="cekGateway">{{ gwMemuat ? "Mengecek…" : "Cek koneksi VPS" }}</button>
@@ -202,7 +198,7 @@ onMounted(() => {
       <b>Perlu diketahui</b>
       <ul style="margin: 6px 0 0 18px">
         <li>Pindah center hanya terjadi kalau center <b>diam total</b> (tanpa balasan apa pun) atau pesan dipantulkan server. Gagal login atau koneksi putus tidak memicu pindah.</li>
-        <li>Perintah yang sama (termasuk ref id untuk OkeConnect) dikirim ke center berikutnya. Karena “diam” belum tentu berarti tidak diproses, ada kecil kemungkinan transaksi terkirim dua kali — terutama portalpulsa yang tidak memakai ref id. Cek riwayat bila ragu.</li>
+        <li>Perintah yang sama dikirim ke center berikutnya. Karena “diam” belum tentu berarti tidak diproses, ada kecil kemungkinan transaksi terkirim dua kali — terutama portalpulsa yang tidak memakai ref id. Cek riwayat bila ragu.</li>
         <li>Deposit portalpulsa selalu hanya lewat Center 1 (tidak ikut cadangan).</li>
         <li>Tombol <b>Tes</b> mengirim perintah cek saldo (tidak memotong saldo) hanya ke center itu.</li>
       </ul>

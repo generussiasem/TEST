@@ -4,7 +4,7 @@ import { sendJabberCommand, listenJabberMessages, setJabberReplyHook } from "./j
 import { sendTelegramMessage } from "./telegram.js";
 import { placePpobOrder, recordPpobSale, cekTagihan, detectPpobStatus, cocokkanBalasanCek, extractTokenCode, syncPpobPrices, getPengaturanTokenPln, setPengaturanTokenPln, getPengaturanHarga, setPengaturanHarga, normalisasiPengaturanHarga, normalisasiUrlKatalog, KATALOG_PAKET_URL_DEFAULT, pratinjauHargaStandar, terapkanHargaStandarSemua, tentukanHargaEditManual, getProviderConfig, finalizePpobOrder, checkDistributorBalance, cekSaldoOtomatisDepositPending, batalkanDepositOtomatis, getDompetDepositOkeconnect, setDompetDepositOkeconnect, parseTagihanListrikDetail, parsePortalpulsaDetail, assertCfgComplete, kirimDepositPortalpulsa, parseDepositSusulan, selesaikanDepositSusulan, tandaiDepositKadaluwarsa, formatBarisDeposit, kirimJabberDenganCadangan, getCenterJabber, setCenterJabber, tesCenterJabber, bacaPindahCenterTerakhir, bacaSemuaCenter, NO_REPLY_DETIK, BATAS_JUMLAH_CENTER } from "./ppob.js";
 import { hashPassword, verifyPassword, createToken, requireAuth, requireAdmin } from "./auth.js";
-import { modeOkeconnect, okeconnectTrx, normalisasiBalasanOke, statusGatewayOkeconnect } from "./okeconnect-http.js";
+import { okeconnectTrx, normalisasiBalasanOke, statusGatewayOkeconnect } from "./okeconnect-http.js";
 import { DobelError, klaimTransaksi, klaimSekali, kunciMutasi, kunciTransaksiKas, jendelaTransaksi, LABEL_JENIS } from "./anti-dobel.js";
 import { getEmployeeByChatId, handleLinkCommand, sendMainMenu, handleAdminCallback, handleAdminSessionMessage } from "./bot-admin.js";
 import { hitungAsetBersih, catatSnapshotModalHarian } from "./modal.js";
@@ -475,12 +475,11 @@ app.put("/api/katalog-paket-url", requireAdmin, async (c) => {
 // kirimJabberDenganCadangan di ppob.js). Hanya admin.
 // ---------------------------------------------------------------------------
 app.get("/api/jabber-centers", requireAdmin, async (c) => {
-  const [okeconnect, portalpulsa, terakhirPindah] = await Promise.all([
-    getCenterJabber(c.env, "okeconnect"),
+  const [portalpulsa, terakhirPindah] = await Promise.all([
     getCenterJabber(c.env, "portalpulsa"),
     bacaPindahCenterTerakhir(c.env),
   ]);
-  return c.json({ okeconnect, portalpulsa, terakhirPindah, batas: { jumlah: BATAS_JUMLAH_CENTER, detik: NO_REPLY_DETIK } });
+  return c.json({ portalpulsa, terakhirPindah, batas: { jumlah: BATAS_JUMLAH_CENTER, detik: NO_REPLY_DETIK } });
 });
 app.put("/api/jabber-centers", requireAdmin, async (c) => {
   try {
@@ -2275,31 +2274,20 @@ async function prosesUpdateTelegram(c, update) {
 async function recheckOrder(env, order, { autoRecord } = {}) {
   const cfg = getProviderConfig(env, order.provider);
 
-  // OkeConnect: perintah cek status "CEK.{nomor tujuan}" (format dari pengguna:
-  // "Cek.085741114833"). Format bisa diganti tanpa ubah kode lewat variabel
-  // JABBER_CEK_TEMPLATE, mis. "CEK.R#{ref}". Placeholder: {ref} {product} {target} {pin}.
-  // portalpulsa: format resmi "STATUS NoHp" (lihat screenshot) — beda total,
-  // dan formatnya juga tidak pakai ref sama sekali (sama seperti transaksi).
-  const defaultTemplate = order.provider === "portalpulsa" ? "STATUS {target}" : "CEK.{target}";
-  const template = order.provider === "portalpulsa" ? defaultTemplate : env.JABBER_CEK_TEMPLATE || defaultTemplate;
-  const body = template
-    .replaceAll("{ref}", order.ref_id)
-    .replaceAll("{product}", order.product_code || "")
-    .replaceAll("{target}", order.target || "")
-    .replaceAll("{pin}", cfg.pin || "");
-  // Balasan diterima kalau memuat ref order ATAU nomor tujuan (format "CEK.NOMOR"
-  // belum tentu membalas dengan ref). Kalau template memuat {ref}, cukup ref.
-  const expectTokens = template.includes("{ref}") ? [order.ref_id] : [order.ref_id, order.target].filter(Boolean);
-  // Mode IP: OkeConnect selalu dicek lewat H2H (tanpa Jabber), termasuk order yang dibuat sebelum pindah.
-  const viaHttp = order.provider === "okeconnect" && (modeOkeconnect(env) === "http" || String(order.request_body || "").startsWith("H2H "));
-  const rawReply = viaHttp
-    ? await okeconnectTrx(env, { product: order.product_code, dest: order.target, refId: order.ref_id, cek: true })
-    : await kirimJabberDenganCadangan(env, cfg, {
-        body,
-        expectTokens,
-        refSeparator: cfg.separator,
-        acceptAnyFromTarget: order.provider === "portalpulsa",
-      });
+  let rawReply;
+  if (order.provider === "okeconnect") {
+    // OkeConnect: cek status lewat H2H (check=1) berdasarkan refID — TANPA Jabber.
+    rawReply = await okeconnectTrx(env, { product: order.product_code, dest: order.target, refId: order.ref_id, cek: true });
+  } else {
+    // portalpulsa: format resmi "STATUS NoHp" (lewat Jabber), formatnya tidak pakai ref sama sekali.
+    const body = `STATUS ${order.target || ""}`;
+    rawReply = await kirimJabberDenganCadangan(env, cfg, {
+      body,
+      expectTokens: [order.ref_id, order.target].filter(Boolean),
+      refSeparator: cfg.separator,
+      acceptAnyFromTarget: true,
+    });
+  }
 
   // Balasan "CEK.NOMOR"/"STATUS NoHp" berisi daftar transaksi ke nomor itu
   // (tanpa ref order). Order dicocokkan lewat ref (kalau ada, khusus
@@ -2393,6 +2381,16 @@ function samaAmanString(a, b) {
 async function prosesPesanJabber(env, text) {
   const hasil = [];
   const terapkan = async (order, status, potongan) => {
+    // Baris hasil CEK TAGIHAN (status 'cek', refID "CEK...") BUKAN order: kalau hasil final cek datang
+    // lewat callback, cukup perbarui balasannya — jangan sampai diubah jadi sukses/gagal & tercatat
+    // sebagai penjualan.
+    if (order.status === "cek") {
+      if (status !== "pending") {
+        await env.DB.prepare("UPDATE ppob_orders SET raw_reply = ? WHERE ref_id = ? AND status = 'cek'").bind(potongan, order.ref_id).run();
+        hasil.push({ ref: order.ref_id, status: "cek" });
+      }
+      return;
+    }
     if (order.finalized) return;
     if (status === "pending" && order.status !== "pending") return;
     if (status !== "pending" && order.status === status) return;
@@ -2405,11 +2403,7 @@ async function prosesPesanJabber(env, text) {
   const refs = [...new Set([...text.matchAll(/R#([A-Za-z0-9]+)/g)].map((m) => m[1]))];
   let adaOrderCocok = false;
   for (const ref of refs) {
-    let order = await env.DB.prepare("SELECT * FROM ppob_orders WHERE ref_id = ?").bind(ref).first();
-    // Order pascabayar dikirim dengan akhiran "A" (R#{ref}A)
-    if (!order && ref.endsWith("A")) {
-      order = await env.DB.prepare("SELECT * FROM ppob_orders WHERE ref_id = ?").bind(ref.slice(0, -1)).first();
-    }
+    const order = await env.DB.prepare("SELECT * FROM ppob_orders WHERE ref_id = ?").bind(ref).first();
     if (!order) continue;
     adaOrderCocok = true;
     const baris = text.split(/\r?\n/).filter((l) => l.includes(`R#${ref}`));
@@ -2474,9 +2468,7 @@ async function prosesPesanJabber(env, text) {
 function labelProviderDariJid(env, from, semuaCenter = {}) {
   const f = String(from || "").toLowerCase();
   const pp = [String(env.PORTALPULSA_TARGET || "trx@im.portalpulsa.com").toLowerCase(), ...(semuaCenter.portalpulsa?.centers || [])];
-  const oke = [String(env.JABBER_TARGET || "okeconnect@gojabber.com").toLowerCase(), ...(semuaCenter.okeconnect?.centers || [])];
   if (pp.includes(f)) return "portalpulsa";
-  if (oke.includes(f)) return "OkeConnect";
   return from || "?";
 }
 

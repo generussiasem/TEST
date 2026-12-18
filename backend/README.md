@@ -219,13 +219,12 @@ bagian yang ditutup titipan juga tidak menambah dompet.
 - Transaksi PPOB **lama** tidak dikoreksi: uangnya tidak pernah tercatat masuk.
   Sesuaikan saldo dompet sekali secara manual (Modal Masuk atau Mutasi).
 
-## Cek status order PPOB (Jabber)
+## Cek status order PPOB
 
-Tombol **Cek Ulang Status** dan cron mengirim `CEK.{nomor tujuan}` (mis.
-`CEK.085741114833`). Format bisa diganti tanpa ubah kode lewat variabel
-`JABBER_CEK_TEMPLATE` (placeholder `{ref}` `{product}` `{target}` `{pin}`).
+**OkeConnect:** tombol **Cek Ulang Status** dan cron memakai H2H `check=1` dengan refID order (lewat IP, tanpa Jabber).
+**portalpulsa:** perintah Jabber `STATUS {nomor tujuan}`.
 
-Balasan OkeConnect berbentuk daftar tanpa ref order:
+Balasan lama (Jabber) berbentuk daftar tanpa ref order:
 
     @21/09/2026 - OK310547
     FIBN7.085741114833 16:36 Sukses SN :04291288217899834259.
@@ -296,11 +295,10 @@ Menu **Katalog Paket** (semua karyawan, rute `/katalog-paket`) menanam situs pak
 
 ## Center Jabber (cadangan otomatis)
 
-Menu **Center Jabber** (admin) mengatur daftar alamat Jabber tujuan per provider (OkeConnect, portalpulsa).
+Menu **Center Jabber** (admin) mengatur daftar alamat Jabber tujuan untuk **portalpulsa** (OkeConnect tidak memakai Jabber).
 Center 1 dicoba dulu; bila tidak ada balasan sama sekali dalam N detik (5–20, bawaan 12) atau pesan
 dipantulkan server, perintah yang sama dikirim ke Center 2, dst. Daftar disimpan di tabel `app_state`
-(kunci `jabber_centers`) — tidak perlu migrasi baru. Bila daftar kosong, dipakai `JABBER_TARGET` /
-`PORTALPULSA_TARGET` seperti sebelumnya. Deposit portalpulsa tidak ikut cadangan.
+(kunci `jabber_centers`) — tidak perlu migrasi baru. Bila daftar kosong, dipakai `PORTALPULSA_TARGET`. Deposit portalpulsa tidak ikut cadangan.
 Endpoint: `GET/PUT /api/jabber-centers`, `POST /api/jabber-centers/tes` (cek saldo ke satu center).
 
 ## Anti-dobel (pencatatan ganda)
@@ -318,13 +316,17 @@ dikira belum masuk). Berlaku untuk web, Mini App, dan bot Telegram sekaligus:
 
 ## OkeConnect via IP (H2H) + gateway VPS
 
-OkeConnect kini bisa dipakai lewat metode **Transaksi via IP**: Worker memanggil gateway di VPS (`../vps-gateway/`),
-gateway menembak `h2h.okeconnect.com` dari IP tetap VPS. Aktif otomatis bila `OKECONNECT_GATEWAY_URL` terisi
-(`OKECONNECT_MODE=jabber` memaksa kembali ke Jabber). Kode: `src/okeconnect-http.js`.
+OkeConnect **seluruhnya** lewat metode **Transaksi via IP** (tanpa Jabber): Worker memanggil gateway di VPS
+(`../vps-gateway/`), gateway menembak `h2h.okeconnect.com` dari IP tetap VPS. Wajib: `OKECONNECT_GATEWAY_URL`,
+secret `OKECONNECT_GATEWAY_KEY` dan `OKECONNECT_CALLBACK_SECRET`. Kode: `src/okeconnect-http.js`.
 
-* Order prabayar, cek saldo, dan cek ulang status (`check=1`) lewat H2H; hasil akhir lewat callback
-  `GET /callback/okeconnect/<OKECONNECT_CALLBACK_SECRET>?refid=&message=`.
-* refID dikirim sebagai angka (`TX1733…` → `1733…`), dan `R#1733…` pada balasan dikembalikan ke `R#TX1733…`.
-* Di mode IP, OkeConnect tidak pernah memakai Jabber. Tagihan **pascabayar** (listrik/PDAM) sengaja berhenti dengan pesan
-  jelas sampai format H2H-nya dipastikan CS OkeConnect (tidak ada di dokumentasi). Portalpulsa tetap Jabber.
+* Semua perintah memakai `/trx` dan dibedakan oleh **kode produk** di katalog: prabayar (mis. `S5`), cek tagihan
+  (`CPLA`, `CPAM225`, `CBPJS`…) dan bayar tagihan (`BPLA`, `BPAM225`, `BBPJS`…). Kode cek dan bayar adalah dua baris
+  produk terpisah di daftar produk (kategori `TAGIHAN` / `AIR PDAM`).
+* **Cek tagihan:** kirim kode cek, lalu cek status (`check=1`) berkala sampai hasil final keluar; disimpan sebagai
+  baris `ppob_orders` status `cek` (bukan penjualan). Callback susulan hanya memperbarui balasannya.
+* **Bayar tagihan:** kode bayar dengan **refID baru** (bukan refID cek), hasil akhir lewat callback
+  `GET /callback/okeconnect/<OKECONNECT_CALLBACK_SECRET>?refid=&message=` atau Cek Ulang Status.
+* refID dikirim apa adanya (`TX…`, `CEK…`); contoh resmi OkeConnect memang berisi huruf.
+* Produk multi-langkah (`CPLN` cek nama token PLN, paket Tri Cuan Max `PKTLIST/PKTCEK/PKTBYR…`) belum didukung.
   Panduan pasang: `../vps-gateway/README.md`.

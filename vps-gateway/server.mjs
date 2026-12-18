@@ -108,7 +108,7 @@ async function panggilOke(path, params) {
 const POLA = {
   product: /^[A-Za-z0-9_-]{1,30}$/,
   dest: /^[A-Za-z0-9._-]{3,40}$/,
-  refID: /^\d{1,20}$/,
+  refID: /^[A-Za-z0-9_-]{1,40}$/,
   qty: /^\d{1,9}$/,
 };
 

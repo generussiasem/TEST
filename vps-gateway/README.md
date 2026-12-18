@@ -10,8 +10,8 @@ Kasir/Bot ──► Worker ──(HTTPS + X-Gateway-Key)──► Gateway di VPS
 ```
 
 * `memberID`, PIN, dan password H2H **hanya ada di VPS** (`.env`). Worker hanya mengirim kode produk, nomor tujuan, refID.
-* Portalpulsa **tetap Jabber** (tidak lewat gateway). OkeConnect tidak memakai Jabber sama sekali. Tagihan **pascabayar**
-  (listrik/PDAM) menunggu format H2H dari CS OkeConnect (tidak ada di dokumentasi, jadi tidak ditebak).
+* Portalpulsa **tetap Jabber** (tidak lewat gateway). OkeConnect **seluruhnya** lewat gateway ini, termasuk tagihan
+  (cek dan bayar listrik/PDAM/BPJS/dll.), tanpa Jabber.
 
 ## 1. Siapkan VPS
 Butuh: VPS Linux dengan IP publik tetap, Node.js 18+ (disarankan 20), dan domain/subdomain yang menunjuk ke VPS
@@ -71,10 +71,8 @@ tetap bisa dicek lewat tombol **Cek Ulang Status** dan cron 5 menit.
 1. Menu **Center Jabber** → kartu *Metode OkeConnect* harus menunjukkan gateway **terhubung** dan IP VPS.
 2. Tekan **Cek Saldo** OkeConnect di aplikasi → saldo harus tampil. Kalau "Pin Salah" atau HTTP 403, cek kredensial / IP terdaftar.
 3. Beli satu produk termurah ke nomor sendiri; pastikan status berubah ke sukses (lewat callback atau Cek Ulang).
-
-## Kembali ke Jabber
-Set `OKECONNECT_MODE = "jabber"` (atau kosongkan `OKECONNECT_GATEWAY_URL`) lalu `wrangler deploy`. Order lama yang dikirim
-lewat IP tetap dicek lewat H2H selama gateway masih hidup.
+4. Tagihan: pakai halaman Tagihan, pilih kode **Cek** (mis. `CPLA`), isi ID pelanggan; nama & nominal harus tampil. Bayar
+   satu tagihan kecil dengan kode **Bayar** pasangannya (mis. `BPLA`) dan pastikan statusnya sukses.
 
 ## Catatan keamanan
 * Gateway menolak permintaan tanpa `X-Gateway-Key`, membatasi 10 percobaan salah/menit per IP, dan memvalidasi semua parameter.
