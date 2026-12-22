@@ -2,7 +2,7 @@ import { Hono } from "hono";
 import { cors } from "hono/cors";
 import { sendJabberCommand, listenJabberMessages, setJabberReplyHook } from "./jabber.js";
 import { sendTelegramMessage } from "./telegram.js";
-import { placePpobOrder, recordPpobSale, cekTagihan, detectPpobStatus, cocokkanBalasanCek, extractTokenCode, syncPpobPrices, getPengaturanTokenPln, setPengaturanTokenPln, getPengaturanHarga, setPengaturanHarga, normalisasiPengaturanHarga, normalisasiUrlKatalog, KATALOG_PAKET_URL_DEFAULT, pratinjauHargaStandar, terapkanHargaStandarSemua, tentukanHargaEditManual, getProviderConfig, finalizePpobOrder, checkDistributorBalance, cekSaldoOtomatisDepositPending, batalkanDepositOtomatis, getDompetDepositOkeconnect, setDompetDepositOkeconnect, parseTagihanListrikDetail, parsePortalpulsaDetail, assertCfgComplete, kirimDepositPortalpulsa, parseDepositSusulan, selesaikanDepositSusulan, tandaiDepositKadaluwarsa, formatBarisDeposit, kirimJabberDenganCadangan, getCenterJabber, setCenterJabber, tesCenterJabber, bacaPindahCenterTerakhir, bacaSemuaCenter, NO_REPLY_DETIK, BATAS_JUMLAH_CENTER } from "./ppob.js";
+import { placePpobOrder, recordPpobSale, cekTagihan, detectPpobStatus, cocokkanBalasanCek, extractTokenCode, syncPpobPrices, getPengaturanTokenPln, setPengaturanTokenPln, getPengaturanHarga, setPengaturanHarga, normalisasiPengaturanHarga, normalisasiUrlKatalog, KATALOG_PAKET_URL_DEFAULT, pratinjauHargaStandar, terapkanHargaStandarSemua, tentukanHargaEditManual, getProviderConfig, finalizePpobOrder, isPostpaid, usesDynamicCost, checkDistributorBalance, cekSaldoOtomatisDepositPending, batalkanDepositOtomatis, getDompetDepositOkeconnect, setDompetDepositOkeconnect, parseTagihanListrikDetail, parsePortalpulsaDetail, assertCfgComplete, kirimDepositPortalpulsa, parseDepositSusulan, selesaikanDepositSusulan, tandaiDepositKadaluwarsa, formatBarisDeposit, kirimJabberDenganCadangan, getCenterJabber, setCenterJabber, tesCenterJabber, bacaPindahCenterTerakhir, bacaSemuaCenter, NO_REPLY_DETIK, BATAS_JUMLAH_CENTER } from "./ppob.js";
 import { hashPassword, verifyPassword, createToken, requireAuth, requireAdmin } from "./auth.js";
 import { okeconnectTrx, normalisasiBalasanOke, statusGatewayOkeconnect } from "./okeconnect-http.js";
 import { DobelError, klaimTransaksi, klaimSekali, kunciMutasi, kunciTransaksiKas, jendelaTransaksi, LABEL_JENIS } from "./anti-dobel.js";
@@ -2326,6 +2326,7 @@ async function terapkanStatusPpob(env, order, status, reply, { autoRecord = fals
   // Jalur otomatis (tanpa kasir) HANYA mencatat order yang dibayar Utang —
   // tidak ada uang yang perlu masuk dompet. Order tunai dibiarkan menunggu
   // konfirmasi kasir supaya kasir memilih dompet tempat uangnya diterima.
+  let dicatatOtomatis = false;
   if (status === "sukses" && autoRecord && order.paid_method === "utang") {
     const product = await env.DB.prepare("SELECT * FROM products WHERE code = ? AND provider = ?")
       .bind(order.product_code, order.provider)
@@ -2334,26 +2335,51 @@ async function terapkanStatusPpob(env, order, status, reply, { autoRecord = fals
       ? await env.DB.prepare("SELECT * FROM wallets WHERE id = ?").bind(order.wallet_id).first()
       : null;
     if (product) {
-      await recordPpobSale(env, {
-        product,
-        wallet,
-        refId: order.ref_id,
-        target: order.target,
-        paidMethod: "utang",
-        contactId: order.contact_id,
-      });
-      await env.DB.prepare("UPDATE ppob_orders SET finalized = 1 WHERE id = ?").bind(order.id).run();
+      // Produk bermodal dinamis (tagihan/PDAM dan portalpulsa): modal & harga TIDAK tetap, jadi tidak boleh
+      // dicatat dengan angka bawaan produk (0 atau komisi) — itu penyebab transaksi tercatat tapi saldo
+      // distributor tidak berkurang. Tagihan pascabayar tidak pernah dicatat otomatis (nominal beda tiap
+      // pelanggan, harga jual diisi kasir). portalpulsa hanya kalau modalnya terbaca dari balasan.
+      let costTotal = null;
+      let bolehOtomatis = true;
+      if (usesDynamicCost(product)) {
+        if (isPostpaid(product)) {
+          bolehOtomatis = false;
+        } else {
+          const hpp = parsePortalpulsaDetail(reply).hpp;
+          if (hpp > 0) costTotal = hpp;
+          else bolehOtomatis = false;
+        }
+      }
+      if (bolehOtomatis) {
+        await recordPpobSale(env, {
+          product,
+          wallet,
+          refId: order.ref_id,
+          target: order.target,
+          costTotal,
+          paidMethod: "utang",
+          contactId: order.contact_id,
+        });
+        await env.DB.prepare("UPDATE ppob_orders SET finalized = 1 WHERE id = ?").bind(order.id).run();
+        dicatatOtomatis = true;
+      }
     }
   }
 
   if (status !== "pending" && order.telegram_chat_id) {
+    const perluDicatat = status === "sukses" && !dicatatOtomatis;
     await sendTelegramMessage(
       env.TELEGRAM_BOT_TOKEN,
       order.telegram_chat_id,
       `Update ${order.ref_id}: ${status}\n${reply}` +
-        (status === "sukses" && !(autoRecord && order.paid_method === "utang")
-          ? '\n\nOrder ini belum dicatat ke dompet — konfirmasi lewat menu "Konfirmasi Order PPOB" (pilih dompet penerima) atau di web.'
-          : "")
+        (perluDicatat ? "\n\nOrder ini belum dicatat ke dompet — tekan tombol di bawah untuk konfirmasi harga & mencatatnya." : ""),
+      {
+        // Teks ini bukan format Markdown (balasan provider bisa berisi _ atau * yang membuat kiriman ditolak).
+        parse_mode: undefined,
+        // Tombol langsung ke layar konfirmasi (sama dengan menu "Konfirmasi Order PPOB"): hasil akhir OkeConnect
+        // datang belakangan lewat callback, jadi tombol ini satu-satunya jalan pintas setelah sukses.
+        ...(perluDicatat ? { reply_markup: { inline_keyboard: [[{ text: "🧾 Konfirmasi Harga", callback_data: `p:s:${order.ref_id}` }]] } } : {}),
+      }
     );
   }
 }

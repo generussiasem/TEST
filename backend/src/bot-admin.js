@@ -1,5 +1,5 @@
 import { sendTelegramMessage, editTelegramMessage, answerCallbackQuery } from "./telegram.js";
-import { finalizePpobOrder, placePpobOrder, usesDynamicCost, parseTagihanListrikDetail, parsePortalpulsaDetail, kirimDepositPortalpulsa, checkDistributorBalance, batalkanDepositOtomatis } from "./ppob.js";
+import { finalizePpobOrder, placePpobOrder, usesDynamicCost, isPostpaid, parseTagihanListrikDetail, parsePortalpulsaDetail, kirimDepositPortalpulsa, checkDistributorBalance, batalkanDepositOtomatis } from "./ppob.js";
 import { bayarHutang } from "./debt.js";
 import { DobelError, klaimTransaksi, kunciMutasi, jendelaTransaksi } from "./anti-dobel.js";
 
@@ -422,12 +422,25 @@ async function eksekusiOrderPpob(env, chatId, { productCode, target, paidMethod,
       },
     };
   }
+  if (result.status === "pending") {
+    // OkeConnect (IP): jawaban langsungnya "akan diproses"; hasil akhir datang lewat callback.
+    text += "\n\n⏳ Hasil akhir (SUKSES/GAGAL) akan dikirim ke chat ini. Begitu sukses, akan ada tombol *Konfirmasi Harga* untuk mencatat transaksinya.";
+  }
   return { text, reply_markup: menuBtn };
 }
 
 // ---------------------------------------------------------------------------
 // KONFIRMASI HARGA JUAL PPOB (sebelum dicatat permanen = "cetak struk"-nya bot)
 // ---------------------------------------------------------------------------
+
+// Harga jual awal di layar konfirmasi. Pascabayar (tagihan/PDAM): nominalnya beda tiap pelanggan, jadi
+// product.sell_price (harga terakhir produk) TIDAK dipakai — awalnya = total tagihan dari balasan provider
+// (kasir tinggal menambah biaya loket lewat "Ubah Harga"). Selain itu: harga order, lalu harga produk.
+function hargaDefaultPpob(order, product) {
+  if (order.sell_price) return order.sell_price;
+  if (product && isPostpaid(product)) return parseTagihanListrikDetail(order.raw_reply).totalTagihan || 0;
+  return product?.sell_price || 0;
+}
 
 async function renderPpobList(env, page) {
   const offset = page * PAGE_SIZE;
@@ -464,7 +477,7 @@ async function renderPpobConfirm(env, refId) {
     };
   }
   const product = await env.DB.prepare("SELECT * FROM products WHERE code = ? AND provider = ?").bind(order.product_code, order.provider).first();
-  const defaultPrice = order.sell_price || product?.sell_price || 0;
+  const defaultPrice = hargaDefaultPpob(order, product);
   // Modal produk pascabayar (tagihan/PDAM) & portalpulsa BARU DIKETAHUI dari
   // balasan provider tiap transaksi — order.cost_price/product.cost_price
   // TIDAK BOLEH ditampilkan mentah-mentah di sini, itu bukan modal riilnya
@@ -498,6 +511,11 @@ async function renderPpobConfirm(env, refId) {
 async function lanjutKonfirmasiPpob(env, chatId, { refId, sellPrice, employeeId }) {
   const order = await env.DB.prepare("SELECT * FROM ppob_orders WHERE ref_id = ?").bind(refId).first();
   if (!order) throw new Error("Order tidak ditemukan");
+  // Jangan pernah mencatat penjualan Rp 0 (mis. tagihan yang harga jualnya belum diisi) — itu membuat
+  // transaksi tercatat tanpa pemasukan/piutang.
+  if (!(Number(sellPrice) > 0)) {
+    throw new Error("Harga jual belum diisi (Rp 0). Tekan ✏️ Ubah Harga lalu kirim harga jualnya, supaya transaksi tidak tercatat Rp 0.");
+  }
   const menuBtn = { inline_keyboard: [[{ text: "🏠 Menu Utama", callback_data: "m:main" }]] };
   if (order.paid_method === "utang") {
     await finalizePpobOrder(env, { refId, sellPrice, employeeId });
@@ -927,7 +945,7 @@ export async function handleAdminCallback(env, callbackQuery) {
       const order = await env.DB.prepare("SELECT * FROM ppob_orders WHERE ref_id = ?").bind(arg).first();
       if (!order) throw new Error("Order tidak ditemukan");
       const product = await env.DB.prepare("SELECT * FROM products WHERE code = ? AND provider = ?").bind(order.product_code, order.provider).first();
-      const defaultPrice = order.sell_price || product?.sell_price || 0;
+      const defaultPrice = hargaDefaultPpob(order, product);
       payload = await lanjutKonfirmasiPpob(env, chatId, { refId: arg, sellPrice: defaultPrice, employeeId: employee.id });
     } else if (ns === "p" && action === "w") {
       // Kasir memilih DOMPET tempat uang pembayaran PPOB diterima

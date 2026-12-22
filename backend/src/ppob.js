@@ -654,7 +654,7 @@ function cocokkanBalasanCekPortalpulsa(order, reply) {
 
 const POSTPAID_CATEGORIES = ["TAGIHAN", "AIR PDAM"];
 
-function isPostpaid(product) {
+export function isPostpaid(product) {
   return POSTPAID_CATEGORIES.includes(product.category);
 }
 
@@ -700,12 +700,17 @@ export function parseTagihanListrikDetail(rawReply) {
   const admin = reply.match(/\bADMIN:([\d.]+)/i);
   const ttag = reply.match(/\bTTAG:([\d.]+)/i);
   const saldo = reply.match(/Saldo\s+([\d.]+)\s*-\s*([\d.]+)\s*=\s*([\d.]+)/i);
+  // Balasan CEK STATUS (check=1) tidak memuat "Saldo A - B = C", tapi memuat "Hrg <angka>" = yang
+  // terpotong dari saldo (contoh resmi: "status Sukses. SN: ... Hrg 6.487 ... Saldo 43.934.743").
+  // Dipakai hanya sebagai cadangan, supaya raw_reply yang tertimpa hasil Cek Ulang Status tetap
+  // bisa menghasilkan modal riil.
+  const hrg = reply.match(/\bHrg\s+([\d.]+)/i);
 
   return {
     tagihanPokok: tag ? toNumber(tag[1]) : null,
     adminBank: admin ? toNumber(admin[1]) : null,
     totalTagihan: ttag ? toNumber(ttag[1]) : null,
-    modalRiil: saldo ? toNumber(saldo[2]) : null,
+    modalRiil: saldo ? toNumber(saldo[2]) : hrg ? toNumber(hrg[1]) : null,
   };
 }
 
@@ -1371,26 +1376,32 @@ async function finalizePpobOrderTanpaGuard(env, { refId, sellPrice, costTotal, t
   // terisi default 0 karena product.cost_price selalu 0) dianggap "tidak
   // diisi" — modal riil diambil dari field "Harga" di raw_reply. Modal 0 tidak
   // pernah valid utk portalpulsa. Angka > 0 yg diketik kasir tetap dihormati.
-  if (product.provider === "portalpulsa" && !(effectiveCostTotal > 0)) effectiveCostTotal = null;
+  // Pascabayar (tagihan/PDAM) sama: modal 0 TIDAK PERNAH valid — itu yang membuat transaksi tercatat
+  // tapi saldo distributor tidak berkurang. 0/kosong dianggap "tidak diisi" dan dicoba dibaca dari balasan.
+  if (usesDynamicCost(product) && !(effectiveCostTotal > 0)) effectiveCostTotal = null;
   if (effectiveCostTotal == null && usesDynamicCost(product)) {
     if (product.provider === "portalpulsa") {
       const detail = parsePortalpulsaDetail(order.raw_reply);
       if (detail.hpp != null) {
         effectiveCostTotal = detail.hpp;
       } else {
-        console.error(
-          `finalizePpobOrder ${refId}: gagal parse field "Harga" dari balasan portalpulsa, fallback ke product.cost_price (selalu 0 utk portalpulsa — cek harus isi manual)`
-        );
+        console.error(`finalizePpobOrder ${refId}: gagal parse field "Harga" dari balasan portalpulsa`);
       }
     } else {
       const detail = parseTagihanListrikDetail(order.raw_reply);
       if (detail.modalRiil != null) {
         effectiveCostTotal = detail.modalRiil;
       } else {
-        console.error(
-          `finalizePpobOrder ${refId}: gagal parse modal riil dari raw_reply, fallback ke product.cost_price (kemungkinan salah utk pascabayar)`
-        );
+        console.error(`finalizePpobOrder ${refId}: gagal parse modal riil dari raw_reply`);
       }
+    }
+    // Modal tidak terbaca & tidak diisi: JANGAN mencatat dengan modal bawaan produk (0 atau angka komisi).
+    // Itu membuat transaksi tercatat tetapi saldo distributor tidak berkurang. Minta diisi manual.
+    if (!(effectiveCostTotal > 0)) {
+      throw new Error(
+        "Modal (nominal yang terpotong dari saldo distributor) tidak bisa dibaca dari balasan provider. " +
+          "Isi kolom Modal secara manual (lihat selisih saldo OkeConnect), lalu konfirmasi lagi. Transaksi belum dicatat."
+      );
     }
   }
 
