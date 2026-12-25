@@ -1,141 +1,9 @@
 <script setup>
-import { ref, computed, onMounted } from "vue";
+import { ref, onMounted } from "vue";
 import { api } from "../api.js";
-import { isAdmin } from "../store.js";
 
-const settings = ref({ store_name: "", address: "", logo_url: "", cetak_struk_url: "" });
-// Harga jual standar = HPP + persentase laba (dibulatkan ke atas). Hanya admin.
-// Alur simpan: pratinjau (berapa produk berubah) -> konfirmasi -> simpan & terapkan.
-// Alamat situs yang ditanam di menu "Katalog Paket". Hanya admin yang mengubah.
-const katalogUrl = ref("");
-const katalogBawaan = ref("");
-const katalogMsg = ref("");
-async function loadKatalogUrl() {
-  try {
-    const r = await api.get("/api/katalog-paket-url");
-    katalogUrl.value = r.bawaan ? "" : r.url;
-    katalogBawaan.value = r.urlBawaan;
-  } catch (_) {}
-}
-async function simpanKatalogUrl() {
-  katalogMsg.value = "";
-  error.value = "";
-  try {
-    const r = await api.put("/api/katalog-paket-url", { url: katalogUrl.value });
-    katalogUrl.value = r.bawaan ? "" : r.url;
-    katalogMsg.value = r.bawaan ? "Memakai alamat bawaan." : "Tersimpan.";
-  } catch (err) {
-    error.value = err.message;
-  }
-}
-// Token PLN portalpulsa: awalan kode produk + No. HP bawaan. Hanya admin.
-const plnForm = ref({ prefixes: "PLN", defaultHp: "" });
-const plnMsg = ref("");
-async function loadPln() {
-  try {
-    const r = await api.get("/api/token-pln-info");
-    plnForm.value = { prefixes: (r.prefixes || []).join(", "), defaultHp: r.defaultHp || "" };
-  } catch (_) {}
-}
-async function simpanPln() {
-  plnMsg.value = "";
-  error.value = "";
-  try {
-    const r = await api.put("/api/pengaturan-token-pln", { prefixes: plnForm.value.prefixes, defaultHp: plnForm.value.defaultHp });
-    plnForm.value = { prefixes: r.prefixes.join(", "), defaultHp: r.defaultHp || "" };
-    plnMsg.value = "Tersimpan.";
-  } catch (err) {
-    error.value = err.message;
-  }
-}
-const hargaForm = ref({ percent: "", rounding: 1000, kecuali: "" });
-const hargaMsg = ref("");
-const hargaPratinjau = ref(null); // { total, jumlah, naik, turun, contoh, body } menunggu konfirmasi
-const hargaBusy = ref(false);
-function bodyHarga() {
-  const p = hargaForm.value.percent;
-  return {
-    percent: p === "" || p == null ? null : Number(p),
-    rounding: Number(hargaForm.value.rounding),
-    excludedCategories: hargaForm.value.kecuali,
-  };
-}
-async function loadHarga() {
-  try {
-    const r = await api.get("/api/pengaturan-harga");
-    hargaForm.value = { percent: r.percent ?? "", rounding: r.rounding || 1000, kecuali: (r.excludedCategories || []).join(", ") };
-  } catch (_) {}
-}
-async function simpanHarga() {
-  hargaMsg.value = "";
-  hargaPratinjau.value = null;
-  error.value = "";
-  hargaBusy.value = true;
-  try {
-    const body = bodyHarga();
-    if (body.percent == null) {
-      await api.put("/api/pengaturan-harga", body);
-      hargaMsg.value = "Harga standar dimatikan (persentase kosong). Harga jual tidak diubah otomatis.";
-      return;
-    }
-    const p = await api.post("/api/pengaturan-harga/pratinjau", body);
-    if (!p.jumlah) {
-      await api.put("/api/pengaturan-harga", body);
-      hargaMsg.value = `Tersimpan. Semua ${p.total} produk yang ikut persentase sudah sesuai harga standar.`;
-      return;
-    }
-    hargaPratinjau.value = { ...p, body };
-  } catch (err) {
-    error.value = err.message;
-  } finally {
-    hargaBusy.value = false;
-  }
-}
-async function konfirmasiHarga(terapkan) {
-  const b = hargaPratinjau.value?.body;
-  if (!b) return;
-  hargaBusy.value = true;
-  error.value = "";
-  try {
-    const r = await api.put("/api/pengaturan-harga", { ...b, terapkan });
-    hargaMsg.value = terapkan
-      ? `Tersimpan dan diterapkan: ${r.diubah} produk harga jualnya diperbarui.`
-      : "Tersimpan. Harga akan dikoreksi pada sinkron berikutnya.";
-    hargaPratinjau.value = null;
-  } catch (err) {
-    error.value = err.message;
-  } finally {
-    hargaBusy.value = false;
-  }
-}
-// Contoh perhitungan langsung di form (rumus sama dengan server: hitungHargaStandar).
-const contohHarga = computed(() => {
-  const p = hargaForm.value.percent;
-  if (p === "" || p == null || !(Number(p) >= 0)) return null;
-  const r = Math.max(1, Number(hargaForm.value.rounding) || 1000);
-  const hitung = (cost) => Math.ceil(Math.round(((cost * (100 + Number(p))) / 100) * 1e6) / 1e6 / r) * r;
-  return [5200, 20150, 100500].map((m) => ({ modal: m, jual: hitung(m) }));
-});
+const settings = ref({ store_name: "", address: "", logo_url: "" });
 const wallets = ref([]);
-// Dompet sumber default deposit OkeConnect (dipakai saat Cek Saldo mendeteksi saldo naik)
-const depositOkeWalletId = ref("");
-const depositOkeMsg = ref("");
-async function loadDepositOkeWallet() {
-  try {
-    const r = await api.get("/api/deposit-okeconnect-wallet");
-    depositOkeWalletId.value = r.walletId || "";
-  } catch (_) {}
-}
-async function simpanDepositOkeWallet() {
-  depositOkeMsg.value = "";
-  error.value = "";
-  try {
-    await api.put("/api/deposit-okeconnect-wallet", { walletId: depositOkeWalletId.value });
-    depositOkeMsg.value = "Dompet sumber deposit OkeConnect disimpan.";
-  } catch (err) {
-    error.value = err.message;
-  }
-}
 const walletForm = ref({ name: "", type: "umum", balance: 0, provider: "okeconnect" });
 const error = ref("");
 const okMsg = ref("");
@@ -219,15 +87,48 @@ async function hapusWallet(w) {
   }
 }
 
-onMounted(() => {
-  load();
-  loadDepositOkeWallet();
-  if (isAdmin()) {
-    loadHarga();
-    loadPln();
-    loadKatalogUrl();
+onMounted(load);
+
+// --- Konfigurasi Sistem (disimpan di database, bukan Variables Cloudflare) ---
+const configItems = ref([]);
+const configForm = ref({});
+const configMsg = ref("");
+const configError = ref("");
+
+async function loadConfig() {
+  try {
+    const r = await api.get("/api/app-settings");
+    configItems.value = r.items;
+    configForm.value = {};
+  } catch (_) {
+    configItems.value = []; // bukan admin / belum tersedia — kartu disembunyikan
   }
-});
+}
+
+async function simpanConfig() {
+  configMsg.value = "";
+  configError.value = "";
+  try {
+    await api.put("/api/app-settings", { values: configForm.value });
+    configMsg.value = "Konfigurasi disimpan. Nilai lama yang dikosongkan tidak diubah.";
+    await loadConfig();
+  } catch (err) {
+    configError.value = err.message;
+  }
+}
+
+async function daftarWebhook() {
+  configMsg.value = "";
+  configError.value = "";
+  try {
+    const r = await api.post("/api/app-settings/telegram-webhook", {});
+    configMsg.value = "Webhook Telegram terdaftar ke " + r.webhook;
+  } catch (err) {
+    configError.value = err.message;
+  }
+}
+
+onMounted(loadConfig);
 </script>
 
 <template>
@@ -235,7 +136,7 @@ onMounted(() => {
     <div class="page-head">
       <div>
         <h1>Pengaturan Toko</h1>
-        <p>Identitas toko dan daftar akun/dompet kas · Deposit saldo portalpulsa ada di menu <RouterLink to="/deposit-portalpulsa">Deposit Portalpulsa</RouterLink></p>
+        <p>Identitas toko dan daftar akun/dompet kas</p>
       </div>
     </div>
 
@@ -249,13 +150,6 @@ onMounted(() => {
           <div class="field"><label>Nama Toko</label><input v-model="settings.store_name" required /></div>
           <div class="field"><label>Alamat</label><input v-model="settings.address" /></div>
           <div class="field"><label>URL Logo</label><input v-model="settings.logo_url" placeholder="https://…" /></div>
-          <div class="field">
-            <label>URL Cetak Struk Eksternal (opsional)</label>
-            <input v-model="settings.cetak_struk_url" placeholder="https://namatoko.cetakstr.uk/" />
-            <p class="muted" style="font-size: 12.5px; margin-top: 4px">
-              Alat cetak struk tagihan dari OkeConnect. Kosongkan kalau tidak dipakai — menu "Cetak Struk Tagihan" akan tersembunyi.
-            </p>
-          </div>
           <button class="btn" type="submit">Simpan</button>
         </form>
       </div>
@@ -270,122 +164,6 @@ onMounted(() => {
         </p>
         <form @submit.prevent="simpanModalAwal">
           <div class="field"><label>Nilai Modal Awal (Rp)</label><input v-model.number="modalAwalForm" type="number" /></div>
-          <button class="btn" type="submit">Simpan</button>
-        </form>
-      </div>
-
-      <div v-if="isAdmin()" class="card">
-        <h3 style="margin-bottom: 12px">Harga Jual Standar (Persentase Laba)</h3>
-        <p class="muted" style="font-size: 13px; margin-bottom: 12px">
-          Harga jual produk PPOB OkeConnect = <b>HPP × (1 + persen)</b>, dibulatkan ke atas. Persen dihitung dari HPP, bukan dari harga jual.
-          Berlaku untuk <b>semua produk prabayar</b> dan dijaga otomatis tiap sinkron — termasuk saat modal berubah. Produk yang kategorinya
-          ada di daftar pengecualian (pascabayar/tagihan), produk portalpulsa, dan barang warung tidak ikut. Kosongkan persentase untuk
-          mematikan fitur. Harga yang diubah kasir di kotak konfirmasi transaksi hanya berlaku untuk transaksi itu.
-        </p>
-        <div v-if="hargaMsg" class="ok-box">{{ hargaMsg }}</div>
-        <form @submit.prevent="simpanHarga">
-          <div class="field">
-            <label>Persentase laba dari HPP (%)</label>
-            <input v-model.number="hargaForm.percent" type="number" min="0" max="1000" step="0.1" placeholder="mis. 5 (kosong = fitur mati)" />
-          </div>
-          <div class="field">
-            <label>Pembulatan ke atas (Rp)</label>
-            <select v-model.number="hargaForm.rounding">
-              <option :value="1">Rp 1 (tanpa pembulatan)</option>
-              <option :value="100">Rp 100</option>
-              <option :value="500">Rp 500</option>
-              <option :value="1000">Rp 1.000</option>
-              <option :value="5000">Rp 5.000</option>
-            </select>
-          </div>
-          <div class="field">
-            <label>Kategori yang TIDAK ikut persentase (pisahkan dengan koma)</label>
-            <input v-model="hargaForm.kecuali" placeholder="TAGIHAN, AIR PDAM" />
-          </div>
-          <div v-if="contohHarga" class="muted" style="font-size: 13px; margin-bottom: 10px">
-            Contoh:
-            <span v-for="(c, i) in contohHarga" :key="c.modal">{{ i ? " · " : "" }}modal {{ rupiah(c.modal) }} → jual <b>{{ rupiah(c.jual) }}</b></span>
-          </div>
-          <button class="btn" type="submit" :disabled="hargaBusy">{{ hargaBusy ? "Memeriksa…" : "Simpan" }}</button>
-        </form>
-
-        <div v-if="hargaPratinjau" class="error-box" style="margin-top: 14px; background: var(--paper); color: var(--ink); border: 1px solid var(--line, #ccc)">
-          <b>{{ hargaPratinjau.jumlah }} dari {{ hargaPratinjau.total }} produk</b> akan berubah harga jualnya
-          ({{ hargaPratinjau.naik }} naik, {{ hargaPratinjau.turun }} turun). Harga manual yang menyimpang akan ditimpa harga standar.
-          <table style="width: 100%; font-size: 12.5px; margin: 8px 0">
-            <thead>
-              <tr><th style="text-align: left">Produk</th><th>Modal</th><th>Sekarang</th><th>Jadi</th></tr>
-            </thead>
-            <tbody>
-              <tr v-for="c in hargaPratinjau.contoh" :key="c.code">
-                <td>{{ c.name }}</td>
-                <td class="num">{{ rupiah(c.cost) }}</td>
-                <td class="num">{{ rupiah(c.lama) }}</td>
-                <td class="num"><b>{{ rupiah(c.baru) }}</b></td>
-              </tr>
-            </tbody>
-          </table>
-          <div class="muted" style="font-size: 12px; margin-bottom: 8px">Menampilkan {{ hargaPratinjau.contoh.length }} perubahan terbesar.</div>
-          <button class="btn" type="button" :disabled="hargaBusy" @click="konfirmasiHarga(true)">Simpan &amp; terapkan sekarang</button>
-          <button class="btn ghost" type="button" :disabled="hargaBusy" style="margin-left: 8px" @click="konfirmasiHarga(false)">Simpan saja (terapkan saat sinkron)</button>
-          <button class="btn ghost" type="button" :disabled="hargaBusy" style="margin-left: 8px" @click="hargaPratinjau = null">Batal</button>
-        </div>
-      </div>
-
-      <div v-if="isAdmin()" class="card">
-        <h3 style="margin-bottom: 12px">Katalog Paket (situs luar)</h3>
-        <p class="muted" style="font-size: 13px; margin-bottom: 12px">
-          Alamat situs yang ditampilkan di menu <b>Katalog Paket</b>. Situs itu milik pihak lain, jadi kalau memblokir tampilan tertanam,
-          karyawan memakai tombol "Buka di tab baru". Kosongkan untuk memakai alamat bawaan.
-        </p>
-        <div v-if="katalogMsg" class="ok-box">{{ katalogMsg }}</div>
-        <form @submit.prevent="simpanKatalogUrl">
-          <div class="field">
-            <label>Alamat situs katalog paket</label>
-            <input v-model="katalogUrl" :placeholder="katalogBawaan || 'https://...'" />
-          </div>
-          <button class="btn" type="submit">Simpan</button>
-        </form>
-      </div>
-
-      <div v-if="isAdmin()" class="card">
-        <h3 style="margin-bottom: 12px">Token PLN Portalpulsa</h3>
-        <p class="muted" style="font-size: 13px; margin-bottom: 12px">
-          Perintah token PLN portalpulsa formatnya beda: <b>kode idpelanggan NoHP PIN</b>. Produk dikenali dari awalan kodenya.
-          Kasir cukup mengetik ID pelanggan (No. HP bawaan dipakai otomatis), atau <b>IDPEL NOHP</b> untuk nomor lain.
-        </p>
-        <div v-if="plnMsg" class="ok-box">{{ plnMsg }}</div>
-        <form @submit.prevent="simpanPln">
-          <div class="field">
-            <label>Awalan kode produk token PLN (pisahkan dengan koma)</label>
-            <input v-model="plnForm.prefixes" placeholder="PLN" />
-          </div>
-          <div class="field">
-            <label>No. HP bawaan (nomor toko)</label>
-            <input v-model="plnForm.defaultHp" inputmode="numeric" placeholder="mis. 085313000066 (kosong = wajib diketik tiap order)" />
-          </div>
-          <button class="btn" type="submit">Simpan</button>
-        </form>
-      </div>
-
-      <div class="card">
-        <h3 style="margin-bottom: 12px">Deposit OkeConnect Otomatis</h3>
-        <p class="muted" style="font-size: 13px; margin-bottom: 12px">
-          Saat tombol <b>Cek Saldo OkeConnect</b> dipakai dan saldo asli naik <b>Rp 50.000 atau lebih</b>, kenaikan itu dicatat
-          otomatis sebagai Mutasi dari dompet sumber di bawah ke Saldo Distributor OkeConnect. Kalau ternyata itu koreksi
-          provider, tekan tombol <b>Bukan deposit</b> yang muncul di hasil Cek Saldo.
-        </p>
-        <div v-if="depositOkeMsg" class="ok-box">{{ depositOkeMsg }}</div>
-        <form @submit.prevent="simpanDepositOkeWallet">
-          <div class="field">
-            <label>Dompet sumber deposit OkeConnect</label>
-            <select v-model.number="depositOkeWalletId" required>
-              <option value="" disabled>Pilih dompet...</option>
-              <option v-for="w in wallets.filter((w) => w.type !== 'distributor_ppob')" :key="w.id" :value="w.id">
-                {{ w.name }} ({{ rupiah(w.balance) }})
-              </option>
-            </select>
-          </div>
           <button class="btn" type="submit">Simpan</button>
         </form>
       </div>
@@ -444,7 +222,7 @@ onMounted(() => {
               <td>{{ w.name }}</td>
               <td>
                 {{ w.type === "distributor_ppob" ? "Distributor PPOB" : "Umum" }}
-                <span v-if="w.type === 'distributor_ppob'" class="muted" style="font-size: 12px"> ({{ w.provider === "portalpulsa" ? "portalpulsa" : "OkeConnect" }}) </span>
+                <span v-if="w.type === 'distributor_ppob'" class="muted" style="font-size: 12px"> (OkeConnect) </span>
               </td>
               <td class="num">{{ rupiah(w.balance) }}</td>
               <td style="white-space: nowrap">
@@ -458,6 +236,33 @@ onMounted(() => {
           </tr>
         </tbody>
       </table>
+    </div>
+    <div v-if="configItems.length" class="card" style="margin-top: 22px">
+      <h3 style="margin-bottom: 6px">Konfigurasi Sistem</h3>
+      <p class="muted" style="font-size: 13px; margin-bottom: 12px">
+        Tersimpan di database, jadi tidak ikut hilang kalau Variables di Cloudflare ter-reset saat deploy dari GitHub.
+        Kosongkan kolom untuk membiarkan nilai lama; isi untuk menggantinya.
+      </p>
+      <div v-if="configMsg" class="ok-box">{{ configMsg }}</div>
+      <div v-if="configError" class="error-box">{{ configError }}</div>
+      <form @submit.prevent="simpanConfig">
+        <div v-for="it in configItems" :key="it.key" class="field">
+          <label>
+            {{ it.label }}
+            <span class="muted" style="font-size: 12px">
+              — {{ it.isSet ? "terisi" + (it.secret ? " (" + it.preview + ")" : "") : "BELUM diisi" }}
+            </span>
+          </label>
+          <input
+            v-model="configForm[it.key]"
+            :type="it.secret ? 'password' : 'text'"
+            :placeholder="it.isSet && !it.secret ? it.preview : it.hint"
+            autocomplete="off"
+          />
+        </div>
+        <button class="btn" type="submit">Simpan Konfigurasi</button>
+        <button class="btn ghost" type="button" style="margin-left: 8px" @click="daftarWebhook">Daftarkan Ulang Webhook Telegram</button>
+      </form>
     </div>
   </div>
 </template>

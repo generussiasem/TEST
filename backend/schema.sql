@@ -6,17 +6,9 @@ CREATE TABLE IF NOT EXISTS store_settings (
   address TEXT,
   logo_url TEXT,
   modal_awal INTEGER,          -- titik nol Pertumbuhan Modal, diisi otomatis dari snapshot hari pertama fitur aktif
-  modal_awal_tanggal TEXT,     -- tanggal snapshot yang dipakai sbg modal_awal
-  cetak_struk_url TEXT         -- (opsional) URL alat cetak struk eksternal, mis. https://namatoko.cetakstr.uk/ (fitur OkeConnect, di luar kendali kita — bisa berubah/berhenti kapan saja)
+  modal_awal_tanggal TEXT      -- tanggal snapshot yang dipakai sbg modal_awal
 );
 INSERT OR IGNORE INTO store_settings (id, store_name) VALUES (1, 'Toko Saya');
-
--- Status kecil aplikasi (key-value), mis. detak jantung Relay Jabber (relay_status)
-CREATE TABLE IF NOT EXISTS app_state (
-  key TEXT PRIMARY KEY,
-  value TEXT,
-  updated_at TEXT DEFAULT (datetime('now'))
-);
 
 -- Karyawan/kasir & admin yang login ke dashboard web
 CREATE TABLE IF NOT EXISTS employees (
@@ -45,11 +37,7 @@ CREATE INDEX IF NOT EXISTS idx_wallets_provider ON wallets(provider);
 
 CREATE TABLE IF NOT EXISTS products (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
-  -- code UNIK PER-PROVIDER (lihat UNIQUE(code, provider) di bawah), BUKAN
-  -- unik utk seluruh tabel — kode produk ditentukan distributor (OkeConnect /
-  -- portalpulsa), jadi dua provider boleh kebetulan punya kode yang sama
-  -- utk produk yang berbeda.
-  code TEXT,                -- kode produk PPOB, mis. "TSEL5" (kosong utk barang warung biasa)
+  code TEXT UNIQUE,        -- kode produk PPOB, mis. "TSEL5" (kosong utk barang warung biasa)
   barcode TEXT UNIQUE,     -- barcode fisik barang warung (kosong utk produk PPOB)
   name TEXT NOT NULL,
   category TEXT,           -- kasar: "PULSA", "TAGIHAN", dst (field "kategori" OkeConnect)
@@ -59,11 +47,9 @@ CREATE TABLE IF NOT EXISTS products (
   stock INTEGER NOT NULL DEFAULT 0,
   active INTEGER NOT NULL DEFAULT 1,      -- 0 = produk PPOB sudah hilang dari daftar harga sumbernya (soft-delete)
   deactivated_at TEXT,                    -- kapan jadi nonaktif, dipakai utk hard-delete otomatis setelah >1 tahun
-  last_synced_at TEXT,                    -- diperbarui HANYA saat sinkron menulis baris ini (baru/berubah/diaktifkan lagi), BUKAN tiap kali kode terlihat di sumber
-  provider TEXT NOT NULL DEFAULT 'okeconnect', -- 'okeconnect' atau 'portalpulsa' — jalur Jabber yang dipakai saat order
-  manually_disabled INTEGER NOT NULL DEFAULT 0, -- 1 = dinonaktifkan manual oleh admin; sinkron harga TIDAK akan mengaktifkannya lagi
-  created_at TEXT DEFAULT (datetime('now')),
-  UNIQUE(code, provider)
+  last_synced_at TEXT,                    -- ditandai tiap kali sinkron melihat kode ini masih ada di sumber
+  provider TEXT NOT NULL DEFAULT 'okeconnect', -- selalu 'okeconnect' — jalur H2H via IP yang dipakai saat order
+  created_at TEXT DEFAULT (datetime('now'))
 );
 CREATE INDEX IF NOT EXISTS idx_products_code ON products(code);
 CREATE INDEX IF NOT EXISTS idx_products_barcode ON products(barcode);
@@ -77,7 +63,6 @@ CREATE TABLE IF NOT EXISTS contacts (
   phone TEXT,
   type TEXT NOT NULL DEFAULT 'pelanggan', -- pelanggan | supplier
   total_debt INTEGER NOT NULL DEFAULT 0,
-  deposit INTEGER NOT NULL DEFAULT 0, -- saldo TITIPAN pelanggan (mis. kembalian yang dititipkan); kewajiban toko ke pelanggan
   created_at TEXT DEFAULT (datetime('now'))
 );
 
@@ -117,7 +102,7 @@ CREATE INDEX IF NOT EXISTS idx_shifts_status ON shifts(status);
 CREATE TABLE IF NOT EXISTS transactions (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   date TEXT NOT NULL DEFAULT (datetime('now')),
-  type TEXT NOT NULL, -- sale | purchase | expense | mutation | capital_in | capital_out | debt_in | debt_out (debt_in/out = uang masuk/keluar dompet karena bayar hutang/titipan, BUKAN penjualan)
+  type TEXT NOT NULL, -- sale | purchase | expense | mutation | capital_in | capital_out
   category TEXT,
   wallet_id INTEGER REFERENCES wallets(id),      -- utk mutation: akun ASAL
   to_wallet_id INTEGER REFERENCES wallets(id),   -- cuma diisi kalau type='mutation': akun TUJUAN
@@ -128,7 +113,6 @@ CREATE TABLE IF NOT EXISTS transactions (
   contact_id INTEGER REFERENCES contacts(id),
   employee_id INTEGER REFERENCES employees(id), -- kasir yang input
   shift_id INTEGER REFERENCES shifts(id), -- shift kasir yang sedang berjalan saat transaksi dibuat (kalau ada)
-  deposit_used INTEGER NOT NULL DEFAULT 0, -- bagian dari amount (type='sale') yang dibayar pakai saldo titipan pelanggan (tidak menambah dompet)
   created_at TEXT DEFAULT (datetime('now'))
 );
 CREATE INDEX IF NOT EXISTS idx_transactions_shift ON transactions(shift_id);
@@ -147,11 +131,9 @@ CREATE TABLE IF NOT EXISTS debts (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   contact_id INTEGER NOT NULL REFERENCES contacts(id),
   date TEXT NOT NULL DEFAULT (datetime('now')),
-  type TEXT NOT NULL, -- utang | piutang | cicilan | titip | pakai_titip | tarik_titip
+  type TEXT NOT NULL, -- utang | piutang | cicilan
   amount INTEGER NOT NULL,
-  note TEXT,
-  wallet_id INTEGER,      -- dompet tempat uang pembayaran/titipan diterima atau dikeluarkan (tanpa FK, sengaja)
-  transaction_id INTEGER  -- transaksi dompet/penjualan yang tertaut (tanpa FK supaya cron bersih-bersih 1 tahun tidak error)
+  note TEXT
 );
 
 -- Transaksi PPOB via Jabber (OkeConnect)
@@ -172,7 +154,7 @@ CREATE TABLE IF NOT EXISTS ppob_orders (
   batch_id TEXT,                        -- grup order dari satu kali "Proses Semua" keranjang PPOB, buat gabung 1 struk
   finalized INTEGER NOT NULL DEFAULT 0, -- 1 = SUDAH dicatat sebagai transaksi (harga jual final terkonfirmasi/terkunci), berlaku utk semua kategori (bukan cuma postpaid lagi)
   auto_checked INTEGER NOT NULL DEFAULT 0, -- 1 = sudah dicek otomatis sekali oleh cron (5 menit setelah dibuat); cron tidak akan cek lagi setelah ini, sisanya lewat tombol manual
-  provider TEXT NOT NULL DEFAULT 'okeconnect', -- selalu 'okeconnect' — jalur Jabber yang dipakai order ini
+  provider TEXT NOT NULL DEFAULT 'okeconnect', -- selalu 'okeconnect' — jalur H2H via IP yang dipakai order ini
   request_body TEXT,                    -- body pesan Jabber asli yang dikirim
   created_at TEXT DEFAULT (datetime('now')),
   updated_at TEXT DEFAULT (datetime('now'))
@@ -205,17 +187,16 @@ CREATE TABLE IF NOT EXISTS modal_snapshots (
   nilai_stok INTEGER NOT NULL DEFAULT 0,
   piutang INTEGER NOT NULL DEFAULT 0,
   hutang INTEGER NOT NULL DEFAULT 0,
-  titipan INTEGER NOT NULL DEFAULT 0,
   aset_bersih INTEGER NOT NULL DEFAULT 0,
   created_at TEXT DEFAULT (datetime('now'))
 );
 
 
--- Pelindung pencatatan dobel (lihat src/anti-dobel.js). Baris kedaluwarsa dibersihkan otomatis.
-CREATE TABLE IF NOT EXISTS anti_dobel (
-  kunci TEXT PRIMARY KEY,
-  ringkasan TEXT,
-  dibuat TEXT NOT NULL DEFAULT (datetime('now')),
-  kedaluwarsa TEXT NOT NULL
+-- Konfigurasi sistem (token bot, URL, secret) disimpan di sini supaya tidak
+-- hilang saat Variables Cloudflare ter-reset. Dibuat otomatis juga oleh
+-- backend/src/settings.js kalau belum ada, jadi tidak wajib dijalankan manual.
+CREATE TABLE IF NOT EXISTS app_settings (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL,
+  updated_at TEXT DEFAULT CURRENT_TIMESTAMP
 );
-CREATE INDEX IF NOT EXISTS idx_anti_dobel_kedaluwarsa ON anti_dobel(kedaluwarsa);
