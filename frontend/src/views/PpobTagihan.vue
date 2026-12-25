@@ -2,6 +2,8 @@
 import { ref, computed, onMounted } from "vue";
 import { useRoute } from "vue-router";
 import { api } from "../api.js";
+import { fmtWaktu } from "../waktu.js";
+import { buatStrukPNG, buatStrukTagihanListrik, parseStrukTagihanListrik, bagikanAtauUnduhGambar } from "../receiptImage.js";
 
 const route = useRoute();
 
@@ -31,9 +33,34 @@ const error = ref("");
 
 // Kotak konfirmasi harga jual (dipakai bersama utk semua order sukses postpaid)
 const confirmTarget = ref(null);
-const confirmForm = ref({ sellPrice: 0, costTotal: 0, paidMethod: "tunai", contactId: null });
+const receiveWallets = ref([]); // dompet penerima uang (bukan saldo distributor)
+const lastReceiveWalletId = ref(null); // dompet yang terakhir dipilih, jadi default transaksi berikutnya
+const confirmForm = ref({ sellPrice: 0, costTotal: 0, paidMethod: "tunai", contactId: null, sisaMethod: "tunai", receiveWalletId: null });
+// Bayar pakai titipan: titipan menutup sebagian/seluruh harga jual, sisanya tunai/utang.
+const titipanInfo = computed(() => {
+  if (confirmForm.value.paidMethod !== "titipan") return null;
+  const c = contacts.value.find((x) => x.id === confirmForm.value.contactId);
+  if (!c) return null;
+  const tersedia = Math.max(Number(c.deposit) || 0, 0);
+  const harga = Number(confirmForm.value.sellPrice) || 0;
+  const dipakai = Math.min(tersedia, harga);
+  return { tersedia, dipakai, sisa: harga - dipakai };
+});
+
+// Dompet tempat uang pembayaran diterima (dipilih kasir tiap transaksi).
+// Tidak perlu kalau dibayar Utang, atau kalau titipan menutup seluruh harga.
+const perluDompet = computed(() => {
+  const m = confirmForm.value.paidMethod;
+  if (m === "tunai") return true;
+  if (m === "titipan") return !!titipanInfo.value && titipanInfo.value.tersedia > 0 && titipanInfo.value.sisa > 0 && confirmForm.value.sisaMethod === "tunai";
+  return false;
+});
+const uangMasuk = computed(() => (confirmForm.value.paidMethod === "titipan" ? titipanInfo.value?.sisa || 0 : Number(confirmForm.value.sellPrice) || 0));
+
 const confirming = ref(false);
 const lastReceipt = ref(null);
+const store = ref({ store_name: "Toko", address: "" });
+const bagikanStatus = ref("");
 
 function rupiah(n) {
   return "Rp" + Number(n || 0).toLocaleString("id-ID");
@@ -118,21 +145,41 @@ async function cekUlang(o) {
 }
 
 function isPostpaidCode(code) {
-  const p = products.value.find((x) => x.code === code);
+  // Halaman ini khusus OkeConnect (portalpulsa tidak dukung pascabayar) —
+  // provider dipatok di sini, bukan cuma code, karena code tidak lagi unik
+  // lintas provider. Tanpa ini, order tagihan bisa "hilang" dari daftar kalau
+  // kodenya kebetulan sama dengan kode portalpulsa (kategori NULL) yang
+  // ketemu duluan oleh .find().
+  const p = products.value.find((x) => x.code === code && x.provider === "okeconnect");
   return p && (p.category === "TAGIHAN" || p.category === "AIR PDAM");
 }
 
+// Tagihan listrik PLN pascabayar -> pakai struk khusus (ID PLGN, NAMA, TARIF
+// DAYA, BULAN, PERIODE, STAND MTR, rincian biaya). Produk lain (BPJS,
+// internet, PDAM) tetap pakai struk umum.
+function looksLikeListrik(code) {
+  const p = products.value.find((x) => x.code === code && x.provider === "okeconnect");
+  return !!p && (/listrik|pln/i.test(p.name || "") || /listrik|pln/i.test(p.code || ""));
+}
+
 async function load() {
-  const [p, o, c] = await Promise.all([
+  const [p, o, c, w, st] = await Promise.all([
     api.get("/api/products"),
     api.get("/api/ppob-orders"),
     api.get("/api/contacts?type=pelanggan"),
+    api.get("/api/wallets"),
+    api.get("/api/store-settings"),
   ]);
   products.value = p;
   orders.value = o;
   contacts.value = c;
+  receiveWallets.value = w.filter((x) => x.type !== "distributor_ppob");
+  store.value = st;
   if (route.query.code) {
-    const match = products.value.find((x) => x.code === route.query.code);
+    // Datang dari tombol "Order" di halaman Katalog (sudah dibatasi ke
+    // OkeConnect saja) — dipatok provider juga di sini supaya tidak ambigu
+    // kalau kebetulan ada kode portalpulsa yang sama persis.
+    const match = products.value.find((x) => x.code === route.query.code && x.provider === "okeconnect");
     if (match) {
       pickCek(match);
     }
@@ -215,14 +262,48 @@ async function doBayar() {
 }
 
 function openConfirm(o) {
-  confirmTarget.value = { refId: o.ref_id, productCode: o.product_code, target: o.target };
+  // tagihan_detail dikirim backend (parseTagihanListrikDetail di ppob.js):
+  // TAG/ADMIN/TTAG dari balasan OkeConnect + modalRiil dari selisih saldo
+  // ("Saldo A - B = C" -> B). Untuk pascabayar, o.cost_price BUKAN modal
+  // riil — itu cuma referensi komisi/insentif rata-rata OkeConnect per kode
+  // produk, jadi TIDAK BOLEH dipakai buat isi field Modal transaksi ini.
+  const detail = o.tagihan_detail || null;
+  const postpaid = isPostpaidCode(o.product_code);
+  const modalTerdeteksi = postpaid ? detail?.modalRiil : null; // null = gagal parse / belum sukses
+  confirmTarget.value = {
+    refId: o.ref_id,
+    productCode: o.product_code,
+    target: o.target,
+    rawReply: o.raw_reply || "",
+    isListrik: looksLikeListrik(o.product_code),
+    detail,
+    modalTidakTerdeteksi: postpaid && modalTerdeteksi == null,
+  };
   confirmForm.value = {
-    sellPrice: o.sell_price || 0,
-    costTotal: o.cost_price || 0,
-    paidMethod: o.paid_method || "tunai",
+    // Kalau pascabayar & berhasil diparse -> pakai modal riil. Kalau
+    // pascabayar tapi GAGAL diparse -> kosongkan (0) supaya kasir wajib isi
+    // manual, jangan diam-diam pakai cost_price yang salah. Kalau bukan
+    // pascabayar (pulsa/kuota, harga tetap) -> tetap pakai cost_price seperti
+    // semula, itu memang benar utk kategori itu.
+    sellPrice: (postpaid && detail?.totalTagihan != null ? detail.totalTagihan : o.sell_price) || 0,
+    costTotal: postpaid ? modalTerdeteksi || 0 : o.cost_price || 0,
+    adminLoket: 0,
+    paidMethod: o.paid_method === "utang" ? "utang" : "tunai",
     contactId: o.contact_id || null,
+    sisaMethod: "tunai",
+    receiveWalletId: lastReceiveWalletId.value || receiveWallets.value[0]?.id || null,
   };
   openedId.value = null;
+}
+
+// "Admin Loket" = fee jasa layanan milik TOKO sendiri di atas total tagihan
+// resmi (TTAG) — tidak pernah ada di balasan OkeConnect, murni kebijakan
+// toko. Menambah/mengubah nilainya otomatis update Harga Jual; kasir tetap
+// bisa timpa manual Harga Jual kalau perlu.
+function terapkanAdminLoket() {
+  const ttag = confirmTarget.value?.detail?.totalTagihan;
+  if (ttag == null) return;
+  confirmForm.value.sellPrice = ttag + (Number(confirmForm.value.adminLoket) || 0);
 }
 
 async function submitKonfirmasi() {
@@ -231,6 +312,20 @@ async function submitKonfirmasi() {
     error.value = "Pilih kontak dulu untuk pembayaran Utang.";
     return;
   }
+  if (perluDompet.value && !confirmForm.value.receiveWalletId) {
+    error.value = "Pilih dompet tempat uang pembayaran diterima.";
+    return;
+  }
+  if (confirmForm.value.paidMethod === "titipan") {
+    if (!confirmForm.value.contactId) {
+      error.value = "Pilih pelanggan dulu untuk pembayaran pakai titipan.";
+      return;
+    }
+    if (!titipanInfo.value || titipanInfo.value.tersedia <= 0) {
+      error.value = "Pelanggan ini tidak punya saldo titipan.";
+      return;
+    }
+  }
   error.value = "";
   confirming.value = true;
   try {
@@ -238,15 +333,23 @@ async function submitKonfirmasi() {
       sellPrice: confirmForm.value.sellPrice,
       costTotal: confirmForm.value.costTotal,
       paidMethod: confirmForm.value.paidMethod,
-      contactId: confirmForm.value.paidMethod === "utang" ? confirmForm.value.contactId : null,
+      contactId: confirmForm.value.paidMethod === "utang" || confirmForm.value.paidMethod === "titipan" ? confirmForm.value.contactId : null,
+      sisaMethod: confirmForm.value.paidMethod === "titipan" ? confirmForm.value.sisaMethod : undefined,
+      receiveWalletId: perluDompet.value ? confirmForm.value.receiveWalletId : undefined,
     });
+    if (perluDompet.value) lastReceiveWalletId.value = confirmForm.value.receiveWalletId;
     lastReceipt.value = {
       refId: confirmTarget.value.refId,
       productCode: confirmTarget.value.productCode,
       target: confirmTarget.value.target,
       sellPrice: confirmForm.value.sellPrice,
+      isListrik: confirmTarget.value.isListrik,
+      rawReply: confirmTarget.value.rawReply,
       paidMethod: confirmForm.value.paidMethod,
       contactName: confirmForm.value.contactId ? contacts.value.find((x) => x.id === confirmForm.value.contactId)?.name : null,
+      titipanDipakai: confirmForm.value.paidMethod === "titipan" ? titipanInfo.value?.dipakai || 0 : 0,
+      titipanSisa: confirmForm.value.paidMethod === "titipan" ? titipanInfo.value?.sisa || 0 : 0,
+      sisaMethod: confirmForm.value.sisaMethod,
       date: new Date().toLocaleString("id-ID"),
     };
     confirmTarget.value = null;
@@ -261,11 +364,74 @@ async function submitKonfirmasi() {
 function cetakStruk() {
   window.print();
 }
+async function bagikanGambar() {
+  if (!lastReceipt.value) return;
+  bagikanStatus.value = "membuat";
+  try {
+    const r = lastReceipt.value;
+    const catatan = [];
+    if (r.paidMethod === "utang") catatan.push(`Utang atas nama ${r.contactName}`);
+    if (r.paidMethod === "titipan") {
+      let t = `Dibayar titipan ${rupiah(r.titipanDipakai)} a.n. ${r.contactName}`;
+      if (r.titipanSisa > 0) t += `, sisa ${rupiah(r.titipanSisa)} ${r.sisaMethod === "utang" ? "jadi utang" : "dibayar tunai"}`;
+      catatan.push(t);
+    }
+
+    let blob;
+    if (r.isListrik) {
+      // Tagihan listrik PLN pascabayar -> struk khusus. TAGIHAN & ADMIN BANK
+      // diambil dari balasan asli OkeConnect; ADMIN LOKET dihitung dari
+      // selisih harga jual dan total tagihan (TTAG) — itu margin toko sendiri,
+      // tidak ada di balasan providernya.
+      const p = parseStrukTagihanListrik(r.rawReply);
+      const totalTagihan = p.totalTagihan != null ? Number(p.totalTagihan) : null;
+      const adminLoket = totalTagihan != null ? r.sellPrice - totalTagihan : null;
+      blob = await buatStrukTagihanListrik({
+        storeName: store.value.store_name,
+        address: store.value.address,
+        date: r.date,
+        idPlgn: r.target,
+        nama: p.nama,
+        tarif: p.tarif,
+        daya: p.daya,
+        jmlBulan: p.jmlBulan,
+        periode: p.periode,
+        standMeter: p.standMeter,
+        tagihan: p.tagihan != null ? Number(p.tagihan) : null,
+        adminBank: p.adminBank != null ? Number(p.adminBank) : null,
+        adminLoket,
+        totalBayar: r.sellPrice,
+        reff: p.reff,
+        catatan,
+      });
+    } else {
+      catatan.unshift(`Target: ${r.target}`);
+      blob = await buatStrukPNG({
+        storeName: store.value.store_name,
+        address: store.value.address,
+        date: r.date,
+        judul: "STRUK TAGIHAN",
+        items: [{ label: r.productCode, amount: r.sellPrice }],
+        total: r.sellPrice,
+        catatan,
+      });
+    }
+    await bagikanAtauUnduhGambar(blob, `struk-tagihan-${Date.now()}.png`, { title: "Struk Tagihan", text: `Struk tagihan ${rupiah(r.sellPrice)}` });
+  } finally {
+    bagikanStatus.value = "";
+  }
+}
+
 function bagikanWA() {
   if (!lastReceipt.value) return;
   const r = lastReceipt.value;
   let text = `*Struk Tagihan*\n${r.date}\n\n${r.productCode}\nTarget: ${r.target}\n\n*Total: ${rupiah(r.sellPrice)}*`;
   if (r.paidMethod === "utang") text += `\n(Utang atas nama ${r.contactName})`;
+  if (r.paidMethod === "titipan") {
+    text += `\n(Dibayar titipan ${rupiah(r.titipanDipakai)} a.n. ${r.contactName}`;
+    if (r.titipanSisa > 0) text += `, sisa ${rupiah(r.titipanSisa)} ${r.sisaMethod === "utang" ? "jadi utang" : "dibayar tunai"}`;
+    text += ")";
+  }
   window.open(`https://wa.me/?text=${encodeURIComponent(text)}`, "_blank");
 }
 
@@ -375,7 +541,20 @@ onMounted(load);
         <h3 style="margin-bottom: 4px">Konfirmasi Pembayaran Tagihan</h3>
         <p class="muted" style="font-size: 13px; margin-bottom: 14px">{{ confirmTarget.productCode }} → {{ confirmTarget.target }}</p>
 
+        <div v-if="confirmTarget.detail && confirmTarget.detail.totalTagihan != null" class="muted" style="font-size: 13px; margin-bottom: 10px; line-height: 1.6">
+          Tagihan pokok: {{ rupiah(confirmTarget.detail.tagihanPokok) }} + Admin Bank: {{ rupiah(confirmTarget.detail.adminBank) }}
+          = Total Tagihan (TTAG): <strong>{{ rupiah(confirmTarget.detail.totalTagihan) }}</strong><br />
+          Modal riil (dari selisih saldo distributor): <strong>{{ rupiah(confirmTarget.detail.modalRiil) }}</strong>
+        </div>
+        <div v-if="confirmTarget.modalTidakTerdeteksi" class="field" style="background: #fff3cd; padding: 8px 10px; border-radius: 6px; font-size: 13px; margin-bottom: 10px">
+          ⚠️ Modal tidak terdeteksi otomatis dari balasan provider. Isi manual sesuai selisih saldo distributor SEBELUM & SESUDAH transaksi ini (jangan biarkan 0).
+        </div>
+
         <div class="field"><label>Modal (nominal tagihan asli yang terpotong dari saldo)</label><input v-model.number="confirmForm.costTotal" type="number" /></div>
+        <div v-if="confirmTarget.detail && confirmTarget.detail.totalTagihan != null" class="field">
+          <label>Admin Loket (fee jasa toko, di luar TTAG)</label>
+          <input v-model.number="confirmForm.adminLoket" type="number" @input="terapkanAdminLoket" />
+        </div>
         <div class="field"><label>Harga Jual (diterima dari pelanggan, termasuk fee)</label><input v-model.number="confirmForm.sellPrice" type="number" /></div>
 
         <div class="field">
@@ -383,6 +562,7 @@ onMounted(load);
           <div style="display: flex; gap: 8px">
             <button type="button" class="btn" :class="{ ghost: confirmForm.paidMethod !== 'tunai' }" style="flex: 1; justify-content: center" @click="confirmForm.paidMethod = 'tunai'">Tunai/Bank</button>
             <button type="button" class="btn" :class="{ ghost: confirmForm.paidMethod !== 'utang' }" style="flex: 1; justify-content: center" @click="confirmForm.paidMethod = 'utang'">Utang</button>
+            <button type="button" class="btn" :class="{ ghost: confirmForm.paidMethod !== 'titipan' }" style="flex: 1; justify-content: center" @click="confirmForm.paidMethod = 'titipan'">Titipan</button>
           </div>
         </div>
         <div v-if="confirmForm.paidMethod === 'utang'" class="field">
@@ -390,6 +570,37 @@ onMounted(load);
           <select v-model.number="confirmForm.contactId">
             <option :value="null" disabled>— pilih pelanggan —</option>
             <option v-for="c in contacts" :key="c.id" :value="c.id">{{ c.name }}</option>
+          </select>
+        </div>
+        <template v-if="confirmForm.paidMethod === 'titipan'">
+          <div class="field">
+            <label>Pelanggan (wajib)</label>
+            <select v-model.number="confirmForm.contactId">
+              <option :value="null" disabled>— pilih pelanggan —</option>
+              <option v-for="c in contacts" :key="c.id" :value="c.id">{{ c.name }}{{ c.deposit > 0 ? ` — titipan ${rupiah(c.deposit)}` : "" }}</option>
+            </select>
+          </div>
+          <div v-if="titipanInfo" class="muted" style="font-size: 13px; margin-bottom: 10px">
+            <template v-if="titipanInfo.tersedia <= 0">Pelanggan ini tidak punya saldo titipan.</template>
+            <template v-else>
+              Titipan {{ rupiah(titipanInfo.tersedia) }} → dipakai <strong>{{ rupiah(titipanInfo.dipakai) }}</strong>
+              <template v-if="titipanInfo.sisa > 0"> · kurang <strong>{{ rupiah(titipanInfo.sisa) }}</strong></template>
+            </template>
+          </div>
+          <div v-if="titipanInfo && titipanInfo.sisa > 0 && titipanInfo.tersedia > 0" class="field">
+            <label>Sisa {{ rupiah(titipanInfo.sisa) }} dibayar</label>
+            <div style="display: flex; gap: 8px">
+              <button type="button" class="btn" :class="{ ghost: confirmForm.sisaMethod !== 'tunai' }" style="flex: 1; justify-content: center" @click="confirmForm.sisaMethod = 'tunai'">Tunai/Bank</button>
+              <button type="button" class="btn" :class="{ ghost: confirmForm.sisaMethod !== 'utang' }" style="flex: 1; justify-content: center" @click="confirmForm.sisaMethod = 'utang'">Jadi Utang</button>
+            </div>
+          </div>
+        </template>
+
+        <div v-if="perluDompet" class="field">
+          <label>Uang {{ rupiah(uangMasuk) }} diterima di dompet</label>
+          <select v-model.number="confirmForm.receiveWalletId">
+            <option :value="null" disabled>— pilih dompet —</option>
+            <option v-for="w in receiveWallets" :key="w.id" :value="w.id">{{ w.name }}</option>
           </select>
         </div>
 
@@ -404,7 +615,10 @@ onMounted(load);
     <div v-if="lastReceipt" class="card no-print" style="margin: 18px 0">
       <h3 style="margin-bottom: 10px">Transaksi Terakhir: {{ lastReceipt.refId }}</h3>
       <button class="btn ghost" style="margin-right: 8px" @click="cetakStruk">🖨️ Cetak Struk</button>
-      <button class="btn ghost" @click="bagikanWA">📤 Bagikan via WhatsApp</button>
+      <button class="btn ghost" style="margin-right: 8px" :disabled="bagikanStatus === 'membuat'" @click="bagikanGambar">
+        {{ bagikanStatus === "membuat" ? "Membuat gambar..." : "🖼️ Bagikan Gambar Struk" }}
+      </button>
+      <button class="btn ghost" @click="bagikanWA">📤 Bagikan Teks (WhatsApp)</button>
     </div>
     <div v-if="lastReceipt" class="receipt-box" style="display: none">
       <div style="text-align: center; margin-bottom: 6px">
@@ -417,6 +631,7 @@ onMounted(load);
       <hr />
       <div class="receipt-row"><strong>TOTAL</strong><strong>{{ rupiah(lastReceipt.sellPrice) }}</strong></div>
       <div v-if="lastReceipt.paidMethod === 'utang'" style="margin-top: 6px">Utang a.n. {{ lastReceipt.contactName }}</div>
+      <div v-if="lastReceipt.paidMethod === 'titipan'" style="margin-top: 6px">Dibayar titipan {{ rupiah(lastReceipt.titipanDipakai) }} a.n. {{ lastReceipt.contactName }}</div>
       <div style="text-align: center; margin-top: 10px">Terima kasih!</div>
     </div>
 
@@ -442,7 +657,7 @@ onMounted(load);
                 <span class="badge" :class="o.status">{{ o.status }}</span>
                 <span v-if="o.status === 'sukses' && !o.finalized" class="badge gagal" style="margin-left: 4px">belum dicatat</span>
               </td>
-              <td class="muted" style="font-size: 12.5px">{{ new Date(o.created_at).toLocaleString("id-ID") }}</td>
+              <td class="muted" style="font-size: 12.5px">{{ fmtWaktu(o.created_at) }}</td>
             </tr>
             <tr v-if="openedId === o.id">
               <td colspan="5" style="background: var(--paper); padding: 14px 16px">
@@ -451,8 +666,8 @@ onMounted(load);
                   <div><span class="muted">Status</span><br /><span class="badge" :class="o.status">{{ o.status }}</span></div>
                   <div><span class="muted">Kode</span><br />{{ o.product_code }}</div>
                   <div><span class="muted">Target (ID Pelanggan/No. Meter)</span><br /><span class="num">{{ o.target }}</span></div>
-                  <div><span class="muted">Dibuat</span><br />{{ new Date(o.created_at).toLocaleString("id-ID") }}</div>
-                  <div><span class="muted">Diperbarui</span><br />{{ new Date(o.updated_at).toLocaleString("id-ID") }}</div>
+                  <div><span class="muted">Dibuat</span><br />{{ fmtWaktu(o.created_at) }}</div>
+                  <div><span class="muted">Diperbarui</span><br />{{ fmtWaktu(o.updated_at) }}</div>
                   <div><span class="muted">Metode Bayar</span><br />{{ o.paid_method === "utang" ? "Utang" : "Tunai/Bank" }}</div>
                   <div v-if="o.status === 'sukses'"><span class="muted">Sudah dicatat sebagai transaksi?</span><br />{{ o.finalized ? "Ya" : "Belum" }}</div>
                 </div>

@@ -1,13 +1,13 @@
 <script setup>
-import { ref, onMounted } from "vue";
+import { ref, computed, onMounted } from "vue";
 import { api } from "../api.js";
+import { awalBulanWib, hariIniWib, fmtWaktu } from "../waktu.js";
 
 function firstOfMonth() {
-  const d = new Date();
-  return new Date(d.getFullYear(), d.getMonth(), 1).toISOString().slice(0, 10);
+  return awalBulanWib();
 }
 function today() {
-  return new Date().toISOString().slice(0, 10);
+  return hariIniWib();
 }
 
 const start = ref(firstOfMonth());
@@ -21,6 +21,10 @@ const expenseForm = ref({ type: "expense", category: "", amount: 0, wallet_id: "
 const wallets = ref([]);
 const expenseMsg = ref("");
 const transactions = ref([]);
+const txPage = ref(1);
+const txTotal = ref(0);
+const TX_PER_PAGE = 20;
+const txTotalPages = computed(() => Math.max(1, Math.ceil(txTotal.value / TX_PER_PAGE)));
 const editing = ref(null);
 
 // Pemasukan lain (jasa/servis non-produk, mis. transfer bank, print, dll) —
@@ -49,7 +53,7 @@ const otherIncomeMsg = ref("");
 const capitalForm = ref({ direction: "capital_in", category: "Setoran Modal", amount: 0, wallet_id: "", note: "" });
 const capitalMsg = ref("");
 
-const typeLabel = { sale: "Penjualan", purchase: "Pembelian Stok", expense: "Biaya", mutation: "Mutasi Akun", capital_in: "Modal Masuk", capital_out: "Modal Keluar" };
+const typeLabel = { sale: "Penjualan", purchase: "Pembelian Stok", expense: "Biaya", mutation: "Mutasi Akun", capital_in: "Modal Masuk", capital_out: "Modal Keluar", debt_in: "Terima Bayar Hutang/Titipan", debt_out: "Bayar Utang/Tarik Titipan" };
 
 function rupiah(n) {
   return "Rp" + Number(n || 0).toLocaleString("id-ID");
@@ -59,19 +63,32 @@ async function load() {
   loading.value = true;
   error.value = "";
   try {
-    const [p, c, t] = await Promise.all([
+    const [p, c] = await Promise.all([
       api.get(`/api/reports/profit?start=${start.value}&end=${end.value}`),
       api.get(`/api/reports/cashflow?start=${start.value}&end=${end.value}`),
-      api.get("/api/transactions"),
     ]);
     profit.value = p;
     cashflow.value = c;
-    transactions.value = t;
+    await loadTransactions();
   } catch (err) {
     error.value = err.message;
   } finally {
     loading.value = false;
   }
+}
+
+// Riwayat transaksi dipisah dari load() di atas supaya ganti halaman tidak
+// perlu hitung ulang laporan laba/arus kas (yang jauh lebih berat).
+async function loadTransactions() {
+  const r = await api.get(`/api/transactions?page=${txPage.value}&perPage=${TX_PER_PAGE}`);
+  transactions.value = r.results;
+  txTotal.value = r.total;
+}
+
+function gantiHalamanTx(p) {
+  if (p < 1 || p > txTotalPages.value) return;
+  txPage.value = p;
+  loadTransactions();
 }
 
 function startEdit(t) {
@@ -121,7 +138,7 @@ async function submitExpense() {
   expenseMsg.value = "";
   error.value = "";
   try {
-    await api.post("/api/transactions", expenseForm.value);
+    await api.postAman("/api/transactions", expenseForm.value);
     expenseMsg.value = "Biaya operasional dicatat.";
     expenseForm.value.amount = 0;
     expenseForm.value.category = "";
@@ -156,7 +173,7 @@ async function submitOtherIncome() {
     }
   }
   try {
-    await api.post("/api/transactions", {
+    await api.postAman("/api/transactions", {
       type: "sale",
       category: otherIncomeForm.value.category,
       amount: otherIncomeForm.value.amount,
@@ -185,7 +202,7 @@ async function submitCapital() {
   capitalMsg.value = "";
   error.value = "";
   try {
-    await api.post("/api/transactions", {
+    await api.postAman("/api/transactions", {
       type: capitalForm.value.direction,
       category: capitalForm.value.category,
       amount: capitalForm.value.amount,
@@ -381,7 +398,7 @@ onMounted(async () => {
         <tbody>
           <tr v-for="t in transactions" :key="t.id">
             <template v-if="editing && editing.id === t.id">
-              <td class="muted" style="font-size: 12.5px">{{ new Date(t.date).toLocaleString("id-ID") }}</td>
+              <td class="muted" style="font-size: 12.5px">{{ fmtWaktu(t.date) }}</td>
               <td>{{ typeLabel[t.type] || t.type }}</td>
               <td><input v-model="editing.category" style="width: 120px" /></td>
               <td class="num">{{ rupiah(t.amount) }}</td>
@@ -392,10 +409,10 @@ onMounted(async () => {
               </td>
             </template>
             <template v-else>
-              <td class="muted" style="font-size: 12.5px">{{ new Date(t.date).toLocaleString("id-ID") }}</td>
+              <td class="muted" style="font-size: 12.5px">{{ fmtWaktu(t.date) }}</td>
               <td>{{ typeLabel[t.type] || t.type }}</td>
               <td>{{ t.category || "—" }}</td>
-              <td class="num" :style="{ color: t.type === 'sale' || t.type === 'capital_in' ? 'var(--till-deep)' : 'var(--red)' }">{{ rupiah(t.amount) }}</td>
+              <td class="num" :style="{ color: t.type === 'sale' || t.type === 'capital_in' || t.type === 'debt_in' ? 'var(--till-deep)' : 'var(--red)' }">{{ rupiah(t.amount) }}</td>
               <td class="muted">{{ t.note || "—" }}</td>
               <td style="white-space: nowrap">
                 <button class="btn ghost" style="padding: 4px 10px; margin-right: 6px" @click="startEdit(t)">Ubah</button>
@@ -408,6 +425,11 @@ onMounted(async () => {
           </tr>
         </tbody>
       </table>
+      <div v-if="txTotal > 0" style="display: flex; align-items: center; gap: 10px; justify-content: flex-end; margin-top: 10px">
+        <span class="muted" style="font-size: 12.5px">{{ txTotal }} transaksi — halaman {{ txPage }} dari {{ txTotalPages }}</span>
+        <button class="btn ghost" style="padding: 4px 10px" :disabled="txPage <= 1" @click="gantiHalamanTx(txPage - 1)">← Sebelumnya</button>
+        <button class="btn ghost" style="padding: 4px 10px" :disabled="txPage >= txTotalPages" @click="gantiHalamanTx(txPage + 1)">Berikutnya →</button>
+      </div>
     </div>
   </div>
 </template>

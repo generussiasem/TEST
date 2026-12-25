@@ -1,6 +1,8 @@
 <script setup>
 import { ref, computed, onMounted, watch } from "vue";
 import { api } from "../api.js";
+import { fmtTgl } from "../waktu.js";
+import { isAdmin } from "../store.js";
 
 const tab = ref("fisik"); // "fisik" | "ppob"
 
@@ -97,6 +99,20 @@ const ppobAddForm = ref(blankPpob());
 // Kata kunci yang diblokir dari sinkronisasi PPOB — produk yang kode/nama/
 // kategorinya cocok tidak ikut disinkron sama sekali (lihat syncPpobPrices).
 const blockedKeywords = ref([]);
+
+// Harga standar (HPP + persentase laba, diatur admin di Pengaturan): produk OkeConnect
+// yang ikut persentase harga jualnya otomatis, jadi kolom harga jual dikunci (read-only).
+// Pascabayar/portalpulsa tidak ikut. Rumus yang sama dengan ikutPersentase() di server.
+const hargaInfo = ref({ aktif: false, excludedCategories: [] });
+async function loadHargaInfo() {
+  try {
+    hargaInfo.value = await api.get("/api/harga-standar-info");
+  } catch (_) {}
+}
+function ikutPersentase(p) {
+  if (!hargaInfo.value.aktif || !p.code || (p.provider && p.provider !== "okeconnect")) return false;
+  return !hargaInfo.value.excludedCategories.includes(String(p.category || "").trim().toUpperCase());
+}
 const showBlocked = ref(false);
 const newKeyword = ref("");
 
@@ -180,9 +196,11 @@ function startPpobEdit(p) {
 async function savePpobEdit() {
   ppobError.value = "";
   try {
-    await api.put(`/api/products/${ppobEditing.value.id}`, ppobEditing.value);
+    const res = await api.put(`/api/products/${ppobEditing.value.id}`, ppobEditing.value);
     ppobEditing.value = null;
-    ppobOkMsg.value = "Produk diperbarui.";
+    ppobOkMsg.value = res?.hargaDisesuaikan
+      ? `Produk diperbarui. Modal berubah, harga jual otomatis disesuaikan ke harga standar ${rupiah(res.sell_price)}.`
+      : "Produk diperbarui.";
     await loadPpob();
   } catch (err) {
     ppobError.value = err.message;
@@ -211,12 +229,13 @@ async function hapusPpob(p) {
   }
 }
 
-async function syncPrices() {
+async function syncPrices(forceArg) {
+  const force = forceArg === true;
   ppobError.value = "";
   ppobOkMsg.value = "";
   syncing.value = true;
   try {
-    const res = await api.post("/api/products/sync", {});
+    const res = await api.post(force ? "/api/products/sync?force=1" : "/api/products/sync", {});
     ppobOkMsg.value =
       `Sinkron selesai — ${res.synced} produk ditulis/diperbarui dari total ${res.total} di sumber` +
       (res.unchanged ? ` (${res.unchanged} sama persis, dilewati biar hemat kuota database)` : "") +
@@ -226,11 +245,28 @@ async function syncPrices() {
         : "") +
       (res.deactivated ? `, ${res.deactivated} dinonaktifkan otomatis (sudah tidak ada di sumber)` : "") +
       (res.skipped ? `, ${res.skipped} dilewati karena data tidak lengkap` : "") +
+      (res.hargaDisesuaikan
+        ? `. ${res.hargaDisesuaikan} produk harga jualnya dikoreksi ke harga standar (${res.modalNaik} modal naik, ${res.modalTurun} modal turun)`
+        : "") +
+      (res.hargaStandarAktif === false && (res.modalNaik || res.modalTurun)
+        ? ". Persentase laba standar belum diatur di Pengaturan, jadi harga jual tidak berubah"
+        : "") +
+      (res.belumDiproses ? `. ${res.belumDiproses} produk belum sempat ditulis (batas Worker) — tekan Sinkron lagi untuk melanjutkan` : "") +
+      (res.failed ? `. PERHATIAN: ${res.failed} produk GAGAL ditulis (${res.lastError})` : "") +
+      (res.naikJadiRugi ? `. PERHATIAN: ${res.naikJadiRugi} produk modalnya naik sampai di atas harga jual, cek harga jualnya` : "") +
       ".";
     ppobPage.value = 1;
     await loadPpob();
   } catch (err) {
-    ppobError.value = err.message;
+    if (!force && /\[butuh-konfirmasi\]/.test(err.message)) {
+      const pesan = err.message.replace("[butuh-konfirmasi] ", "");
+      if (window.confirm(pesan + "\n\nLanjutkan sinkron paksa?")) {
+        return await syncPrices(true);
+      }
+      ppobError.value = pesan;
+    } else {
+      ppobError.value = err.message;
+    }
   } finally {
     syncing.value = false;
   }
@@ -243,6 +279,7 @@ function switchTab(t) {
 }
 
 onMounted(async () => {
+  loadHargaInfo();
   await loadFisik();
 });
 </script>
@@ -346,7 +383,7 @@ onMounted(async () => {
 
       <div class="page-head">
         <button class="btn" @click="ppobShowAdd = !ppobShowAdd">{{ ppobShowAdd ? "Batal" : "+ Produk PPOB Manual" }}</button>
-        <button class="btn ghost" :disabled="syncing" @click="syncPrices">{{ syncing ? "Sinkron…" : "Sinkron Harga PPOB (OkeConnect)" }}</button>
+        <button v-if="isAdmin()" class="btn ghost" :disabled="syncing" @click="syncPrices">{{ syncing ? "Sinkron…" : "Sinkron Harga PPOB (OkeConnect)" }}</button>
         <button class="btn ghost" @click="showBlocked = !showBlocked">{{ showBlocked ? "Tutup" : "🚫 Kata Kunci Diblokir" }}</button>
       </div>
 
@@ -394,6 +431,13 @@ onMounted(async () => {
           </div>
           <div class="form-row">
             <div class="field"><label>Kode produk (SKU)</label><input v-model="ppobAddForm.code" required /></div>
+            <div class="field">
+              <label>Provider</label>
+              <select v-model="ppobAddForm.provider">
+                <option value="okeconnect">OkeConnect</option>
+                <option value="portalpulsa">portalpulsa</option>
+              </select>
+            </div>
           </div>
           <div class="form-row">
             <div class="field"><label>Harga Modal</label><input v-model.number="ppobAddForm.cost_price" type="number" min="0" /></div>
@@ -430,10 +474,19 @@ onMounted(async () => {
                 <td><input v-model="ppobEditing.name" /></td>
                 <td class="muted num" style="font-size: 12.5px">{{ p.code }}</td>
                 <td>
-                  <span class="badge">OkeConnect</span>
+                  <span class="badge" :class="p.provider === 'portalpulsa' ? 'gagal' : 'sukses'">{{ p.provider === "portalpulsa" ? "portalpulsa" : "OkeConnect" }}</span>
                 </td>
                 <td><input v-model.number="ppobEditing.cost_price" type="number" style="width: 90px" /></td>
-                <td><input v-model.number="ppobEditing.sell_price" type="number" style="width: 90px" /></td>
+                <td>
+                  <input
+                    v-model.number="ppobEditing.sell_price"
+                    type="number"
+                    style="width: 90px"
+                    :readonly="ikutPersentase(p)"
+                    :style="ikutPersentase(p) ? 'background:var(--paper); color:var(--ink-soft)' : ''"
+                  />
+                  <div v-if="ikutPersentase(p)" class="muted" style="font-size: 11px">mengikuti harga standar</div>
+                </td>
                 <td><span class="badge" :class="p.active ? 'sukses' : 'gagal'">{{ p.active ? "Aktif" : "Nonaktif" }}</span></td>
                 <td style="white-space: nowrap">
                   <button class="btn" style="padding: 4px 10px" @click="savePpobEdit">Simpan</button>
@@ -447,14 +500,19 @@ onMounted(async () => {
                 </td>
                 <td class="muted num" style="font-size: 12.5px">{{ p.code }}</td>
                 <td>
-                  <span class="badge sukses">OkeConnect</span>
+                  <span class="badge" :class="p.provider === 'portalpulsa' ? 'gagal' : 'sukses'">{{ p.provider === "portalpulsa" ? "portalpulsa" : "OkeConnect" }}</span>
                 </td>
                 <td class="num">{{ rupiah(p.cost_price) }}</td>
-                <td class="num">{{ rupiah(p.sell_price) }}</td>
+                <td class="num">
+                  {{ rupiah(p.sell_price) }}
+                  <div v-if="p.cost_price > 0 && p.sell_price < p.cost_price" style="font-size: 11.5px; color: #b3392c; font-weight: 600">
+                    Rugi {{ rupiah(p.cost_price - p.sell_price) }}
+                  </div>
+                </td>
                 <td>
                   <span class="badge" :class="p.active ? 'sukses' : 'gagal'">{{ p.active ? "Aktif" : "Nonaktif" }}</span>
                   <div v-if="!p.active && p.deactivated_at" class="muted" style="font-size: 11px">
-                    sejak {{ new Date(p.deactivated_at).toLocaleDateString("id-ID") }}
+                    sejak {{ fmtTgl(p.deactivated_at) }}
                   </div>
                 </td>
                 <td style="white-space: nowrap">

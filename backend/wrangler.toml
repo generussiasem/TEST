@@ -13,44 +13,46 @@ compatibility_date = "2026-09-09"
 # di-inject ulang tiap deploy, bukan disimpan manual di dashboard Cloudflare).
 keep_vars = true
 
-# Cron untuk cek ulang transaksi PPOB yang masih "pending" (misal balasan OkeConnect telat),
-# ditambah jadwal harian jam 03:00 UTC untuk pembersihan riwayat >1 tahun,
-# jadwal tiap 8 jam untuk sinkron otomatis harga PPOB, dan jadwal tiap 6 jam
-# untuk sinkron saldo dompet distributor (lihat scheduled() di index.js —
-# event.cron dipakai untuk membedakan semuanya).
+# Satu cron saja (tiap 5 menit) supaya hemat kuota akun Workers Free (maks 5 cron
+# per AKUN, bukan per Worker). Semua jadwal lain dibedakan di scheduled() (index.js)
+# berdasarkan jam UTC dari event.scheduledTime:
+#   tiap 5 menit        -> cek ulang status order PPOB yang masih pending
+#   03:00 UTC (10 WIB)  -> bersih-bersih data lama (>1 tahun)
+#   23:00 UTC (06 WIB)  -> sinkron harga PPOB OkeConnect, sekali sehari
+#   (cek saldo distributor TIDAK otomatis — manual lewat tombol Cek Saldo)
+#   17:00 UTC (00 WIB)  -> snapshot harian Pertumbuhan Modal (modal.js)
 [triggers]
-# */5 * * * *  -> cek ulang status order PPOB yang masih pending (tiap 5 menit)
-# 0 3 * * *    -> bersih-bersih data lama (jam 10 pagi WIB)
-# 0 23 * * *   -> sinkron harga PPOB OkeConnect, SEKALI SEHARI jam 06:00 WIB
-#                 (23:00 UTC = 06:00 WIB, karena WIB = UTC+7). Sengaja tidak
-#                 sering-sering — sinkron sekarang cuma menulis baris yang
-#                 berubah (lihat syncPpobPrices di ppob.js), tapi tetap ada
-#                 biaya baca+kirim ke API OkeConnect tiap kali jalan.
-# 0 */6 * * *  -> sinkron saldo dompet distributor ke angka ASLI OkeConnect
-#                 (GET /trx/balance, H2H via IP — lihat checkDistributorBalance
-#                 di ppob.js) — jam 00:00, 06:00, 12:00, 18:00 UTC.
-# 0 17 * * *   -> catat snapshot harian Pertumbuhan Modal, PERSIS jam 00:00 WIB
-#                 (17:00 UTC = 00:00 WIB) — pas pergantian hari toko, lihat
-#                 catatSnapshotModalHarian di modal.js.
-crons = ["*/5 * * * *", "0 3 * * *", "0 23 * * *", "0 */6 * * *", "0 17 * * *"]
+crons = ["*/5 * * * *"]
 
 [[d1_databases]]
 binding = "DB"
 database_name = "kasir-ppob-db"
 database_id = "16b154f7-7235-403e-9ddb-7dd1da4b20b7"
 
-# KONFIGURASI (token bot, URL, secret relay) SEKARANG TERSIMPAN DI DATABASE,
-# bukan lagi bergantung pada Variables/Secrets Cloudflare yang sering ter-reset
-# saat deploy dari GitHub. Lihat backend/src/settings.js.
-#   - Ubah nilainya lewat web: menu Pengaturan > Konfigurasi Sistem (admin).
-#   - Variables/Secrets Cloudflare TIDAK wajib lagi. Kalau masih terisi, nilainya
-#     otomatis disalin ke database sekali, lalu database yang dipakai.
-#   - Yang dikelola: TELEGRAM_BOT_TOKEN, TELEGRAM_SECRET, MINIAPP_URL,
-#     PRICE_LIST_URL, OKECONNECT_RELAY_URL, OKECONNECT_RELAY_SECRET.
-#     AUTH_SECRET (tanda tangan login) dibuat otomatis, tidak perlu diisi.
-#   - Setelah mengganti Token Bot / Secret Webhook, klik "Daftarkan Ulang
-#     Webhook Telegram" di halaman yang sama.
-#
-# Integrasi PPOB OkeConnect lewat "Transaksi Order dengan IP" melalui relay
-# VPS (lihat folder relay-vps/). Kredensial OkeConnect (memberID/PIN/password)
-# hidup di .env VPS itu, BUKAN di Worker.
+[vars]
+# --- OkeConnect: SELURUHNYA lewat IP (H2H) via gateway di VPS (folder vps-gateway/). TANPA Jabber. ---
+# Wajib diisi: alamat gateway (HTTPS).
+OKECONNECT_GATEWAY_URL = "https://gateway.domain-anda.com"
+# Secret (wrangler secret put ...):
+#   OKECONNECT_GATEWAY_KEY       -> sama dengan GATEWAY_KEY di .env VPS
+#   OKECONNECT_CALLBACK_SECRET   -> bagian rahasia URL callback: https://<worker>/callback/okeconnect/<rahasia>
+# (JABBER_TARGET / JABBER_PIN / JABBER_CEK_TEMPLATE lama TIDAK dipakai lagi.)
+
+# Target Jabber provider portalpulsa. Dicoba dulu "trx@im.portalpulsa.com"
+# (pola JID resmi mirip OkeConnect center@mitra.orderkuota.com) — kalau tidak
+# ada balasan/ack, coba alternatif "portalpulsa.trx@jabbim.com".
+PORTALPULSA_TARGET = "trx@im.portalpulsa.com"
+
+# Secrets (isi lewat: wrangler secret put NAMA, ATAU dashboard Cloudflare
+# Settings -> Variables and Secrets -> tipe "Secret")
+#   TELEGRAM_BOT_TOKEN     -> token bot dari @BotFather
+#   TELEGRAM_SECRET        -> token rahasia untuk validasi webhook Telegram
+#   JABBER_JID             -> akun Jabber (dipakai PORTALPULSA; OkeConnect tidak memakai Jabber)
+#   JABBER_PASSWORD        -> password akun Jabber tersebut
+#   PORTALPULSA_JID        -> (OPSIONAL) isi HANYA kalau akun Jabber portalpulsa BEDA dari JABBER_JID.
+#                              Kalau kosong, otomatis pakai JABBER_JID.
+#   PORTALPULSA_PASSWORD   -> (OPSIONAL) sama seperti di atas, fallback ke JABBER_PASSWORD kalau kosong
+#   PORTALPULSA_PIN        -> WAJIB diisi — PIN transaksi PPOB portalpulsa Anda
+#   RELAY_SECRET           -> (Opsional, untuk Relay Jabber di HP/PC) kunci rahasia panjang & acak; harus sama
+#                              dengan RELAY_SECRET di file .env program relay. Isi lewat Dashboard Cloudflare
+#                              (Settings -> Variables and Secrets), jangan ditulis di file ini.
