@@ -2327,6 +2327,7 @@ async function terapkanStatusPpob(env, order, status, reply, { autoRecord = fals
   // tidak ada uang yang perlu masuk dompet. Order tunai dibiarkan menunggu
   // konfirmasi kasir supaya kasir memilih dompet tempat uangnya diterima.
   let dicatatOtomatis = false;
+  let hargaDicatat = 0;
   if (status === "sukses" && autoRecord && order.paid_method === "utang") {
     const product = await env.DB.prepare("SELECT * FROM products WHERE code = ? AND provider = ?")
       .bind(order.product_code, order.provider)
@@ -2350,8 +2351,10 @@ async function terapkanStatusPpob(env, order, status, reply, { autoRecord = fals
           else bolehOtomatis = false;
         }
       }
+      // Harga jual masih Rp0 (mis. kode portalpulsa baru): jangan dicatat, tunggu kasir mengisi harga.
+      if (!(product.sell_price > 0)) bolehOtomatis = false;
       if (bolehOtomatis) {
-        await recordPpobSale(env, {
+        const rec = await recordPpobSale(env, {
           product,
           wallet,
           refId: order.ref_id,
@@ -2360,8 +2363,11 @@ async function terapkanStatusPpob(env, order, status, reply, { autoRecord = fals
           paidMethod: "utang",
           contactId: order.contact_id,
         });
-        await env.DB.prepare("UPDATE ppob_orders SET finalized = 1 WHERE id = ?").bind(order.id).run();
+        await env.DB.prepare("UPDATE ppob_orders SET finalized = 1, sell_price = ?, cost_price = ? WHERE id = ?")
+          .bind(rec.sellPrice, rec.costTotal, order.id)
+          .run();
         dicatatOtomatis = true;
+        hargaDicatat = rec.sellPrice;
       }
     }
   }
@@ -2372,6 +2378,7 @@ async function terapkanStatusPpob(env, order, status, reply, { autoRecord = fals
       env.TELEGRAM_BOT_TOKEN,
       order.telegram_chat_id,
       `Update ${order.ref_id}: ${status}\n${reply}` +
+        (dicatatOtomatis ? `\n\nSudah dicatat sebagai HUTANG Rp${hargaDicatat.toLocaleString("id-ID")}. Tekan Ubah Harga kalau perlu diganti.` : "") +
         (perluDicatat ? "\n\nOrder ini belum dicatat ke dompet — tekan tombol di bawah untuk konfirmasi harga & mencatatnya." : ""),
       {
         // Teks ini bukan format Markdown (balasan provider bisa berisi _ atau * yang membuat kiriman ditolak).
@@ -2379,6 +2386,7 @@ async function terapkanStatusPpob(env, order, status, reply, { autoRecord = fals
         // Tombol langsung ke layar konfirmasi (sama dengan menu "Konfirmasi Order PPOB"): hasil akhir OkeConnect
         // datang belakangan lewat callback, jadi tombol ini satu-satunya jalan pintas setelah sukses.
         ...(perluDicatat ? { reply_markup: { inline_keyboard: [[{ text: "🧾 Konfirmasi Harga", callback_data: `p:s:${order.ref_id}` }]] } } : {}),
+        ...(dicatatOtomatis ? { reply_markup: { inline_keyboard: [[{ text: "✏️ Ubah Harga", callback_data: `p:kor:${order.ref_id}` }]] } } : {}),
       }
     );
   }

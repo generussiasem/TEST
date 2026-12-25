@@ -1,3 +1,4 @@
+import { UI_TRANSAKSI } from "./miniapp-transaksi-ui.js";
 // Halaman Telegram Mini App — SENGAJA satu file HTML+CSS+JS polos (bukan
 // Vue/build step) supaya tidak perlu proses build/deploy terpisah dari
 // dashboard web: cukup di-serve langsung dari Worker yang sama lewat
@@ -148,12 +149,14 @@ function render() {
       '<div class="tab' + (currentTab === "ppob" ? " active" : "") + '" data-tab="ppob">📱 PPOB</div>' +
       '<div class="tab' + (currentTab === "katalog" ? " active" : "") + '" data-tab="katalog">📋 Katalog</div>' +
       '<div class="tab' + (currentTab === "mutasi" ? " active" : "") + '" data-tab="mutasi">🔁 Mutasi</div>' +
+      '<div class="tab' + (currentTab === "transaksi" ? " active" : "") + '" data-tab="transaksi">🧾 Transaksi</div>' +
     '</div>' +
     '<div id="tabBody"></div>';
   app.querySelectorAll(".tab").forEach((el) => el.addEventListener("click", () => { currentTab = el.dataset.tab; render(); }));
   if (currentTab === "hutang") renderHutangTab();
   else if (currentTab === "ppob") renderPpobTab();
   else if (currentTab === "mutasi") renderMutasiTab();
+  else if (currentTab === "transaksi") renderTransaksiTab();
   else renderKatalogTab();
 }
 
@@ -945,7 +948,7 @@ async function showOrderStatus(refId, product) {
 
 async function renderConfirmForm(order, product) {
   const body = document.getElementById("tabBody");
-  const defaultPrice = order.sell_price || product.sell_price || 0;
+  const defaultPrice = product.tagihan || order.sell_price || product.sell_price || 0;
   // Order yang dibayar Utang tidak ada uang masuk; selain itu kasir memilih dompet penerima.
   const perluDompet = order.paid_method !== "utang";
   let wallets = [];
@@ -976,7 +979,8 @@ async function renderConfirmForm(order, product) {
       await api("/ppob-orders/" + order.ref_id + "/konfirmasi", { method: "POST", body: JSON.stringify({ sellPrice, receiveWalletId }) });
       haptic("ok");
       const body2 = document.getElementById("tabBody");
-      body2.innerHTML = '<div class="card"><div class="success">✅ Dicatat dengan harga ' + rupiah(sellPrice) + '. Sudah masuk laporan web.</div><button class="btn secondary" id="doneBtn">Selesai</button></div>';
+      body2.innerHTML = '<div class="card"><div class="success">✅ Dicatat dengan harga ' + rupiah(sellPrice) + '. Sudah masuk laporan web.</div><button class="btn secondary" id="editBtn">✏️ Ubah Harga</button><button class="btn secondary" id="doneBtn">Selesai</button></div>';
+      document.getElementById("editBtn").addEventListener("click", () => trxUbahHarga(order.ref_id, sellPrice));
       document.getElementById("doneBtn").addEventListener("click", render);
     } catch (err) {
       haptic("err");
@@ -985,6 +989,7 @@ async function renderConfirmForm(order, product) {
   });
 }
 
+${UI_TRANSAKSI}
 boot();
 </script>
 </body>

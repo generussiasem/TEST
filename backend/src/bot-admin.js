@@ -16,6 +16,9 @@ import { DobelError, klaimTransaksi, kunciMutasi, jendelaTransaksi } from "./ant
 // bot_sessions per chat_id, karena Cloudflare Worker stateless antar-request.
 // ---------------------------------------------------------------------------
 
+import { koreksiHargaPpob, cariTransaksiPpob } from "./ppob-koreksi.js";
+import { menuCatat, handleCatatCallback, handleCatatSession, simpanCatatan, isKodeCek } from "./bot-catat.js";
+
 const PAGE_SIZE = 6;
 const SESSION_TIMEOUT_MINUTES = 5; // sesi "menunggu input" (nominal bayar/harga) otomatis batal kalau tidak dibalas dalam waktu ini
 
@@ -161,11 +164,13 @@ function mainMenuKeyboard(env, employee) {
   if (env?.MINIAPP_URL) {
     rows.push([{ text: "🧮 Buka Mini App Kasir", web_app: { url: env.MINIAPP_URL } }]);
   }
+  rows.push([{ text: "📝 Catat Transaksi", callback_data: "ct:menu" }]);
+  rows.push([{ text: "🧾 Cek & Bayar Tagihan", callback_data: "tg:l:0" }]);
   rows.push([{ text: "📋 Cek Hutang Pelanggan", callback_data: "h:l:0" }]);
   rows.push([{ text: "🗂️ Katalog PPOB (OkeConnect)", callback_data: "k:kat" }]);
   rows.push([{ text: "🔎 Transaksi PPOB (cari cepat)", callback_data: "b:cari:0" }]);
   rows.push([{ text: "📦 Transaksi Portalpulsa", callback_data: "pp:start" }]);
-  rows.push([{ text: "🧾 Konfirmasi Order PPOB", callback_data: "p:l:0" }]);
+  rows.push([{ text: "✅ Konfirmasi Harga", callback_data: "p:l:0" }]);
   rows.push([{ text: "💳 Saldo Distributor", callback_data: "m:saldo" }]);
   rows.push([{ text: "💰 Saldo Semua Dompet", callback_data: "m:dompet" }]);
   rows.push([{ text: "📊 Laporan Transaksi", callback_data: "lap:menu" }]);
@@ -385,6 +390,11 @@ async function pilihProdukPpob(env, chatId, code, isNew = false) {
     product = await env.DB.prepare("SELECT * FROM products WHERE code = ? AND provider = 'okeconnect'").bind(code).first();
     if (!product) throw new Error(`Produk "${code}" tidak ditemukan.`);
   }
+  // Kode CEK tagihan tidak boleh dikirim sebagai order/penjualan.
+  if (isKodeCek(product)) {
+    await setSession(env, chatId, "ct_tg_id", { productCode: code });
+    return { text: `*${product.name}*\nKirim ID pelanggan untuk cek tagihan:`, reply_markup: { inline_keyboard: [[{ text: "❌ Batal", callback_data: "ct:menu" }]] } };
+  }
   await setSession(env, chatId, "awaiting_ppob_target", { productCode: code, isNew });
   return {
     text: isNew
@@ -403,6 +413,7 @@ async function eksekusiOrderPpob(env, chatId, { productCode, target, paidMethod,
     target,
     paidMethod,
     contactId,
+    telegramChatId: chatId, // hasil susulan + tombol Konfirmasi Harga dikirim ke chat ini
     // SELALU eksplisit, jangan null — pilihProdukPpob SUDAH memastikan kode
     // non-baru ini provider='okeconnect' saat dipilih (lihat komentarnya),
     // tapi kalau di sini di-null-kan, placePpobOrder jatuh ke query tanpa
@@ -457,6 +468,7 @@ async function renderPpobList(env, page) {
   if (page > 0) navRow.push({ text: "⬅️ Sebelumnya", callback_data: `p:l:${page - 1}` });
   if (hasMore) navRow.push({ text: "Berikutnya ➡️", callback_data: `p:l:${page + 1}` });
   if (navRow.length) keyboard.push(navRow);
+  keyboard.push([{ text: "✏️ Ubah harga yang sudah dicatat", callback_data: "p:r" }]);
   keyboard.push([{ text: "🏠 Menu Utama", callback_data: "m:main" }]);
 
   const text = rows.length
@@ -470,12 +482,7 @@ async function renderPpobConfirm(env, refId) {
   if (!order) {
     return { text: "Order tidak ditemukan.", reply_markup: { inline_keyboard: [[{ text: "🔙 Kembali", callback_data: "p:l:0" }]] } };
   }
-  if (order.finalized) {
-    return {
-      text: `Order *${refId}* sudah pernah dicatat sebelumnya.`,
-      reply_markup: { inline_keyboard: [[{ text: "🔙 Kembali", callback_data: "p:l:0" }]] },
-    };
-  }
+  if (order.finalized) return renderSudahDicatat(env, order);
   const product = await env.DB.prepare("SELECT * FROM products WHERE code = ? AND provider = ?").bind(order.product_code, order.provider).first();
   const defaultPrice = hargaDefaultPpob(order, product);
   // Modal produk pascabayar (tagihan/PDAM) & portalpulsa BARU DIKETAHUI dari
@@ -496,7 +503,7 @@ async function renderPpobConfirm(env, refId) {
       modalCatatan = "\n⚠️ Modal tidak terdeteksi otomatis dari balasan provider — akan dicoba lagi saat dicatat, tapi cek dulu balasan mentahnya di bawah kalau meleset.";
     }
   }
-  const text = `*${order.ref_id}*\n${order.product_code} → ${order.target}\nModal: ${modalTampil != null ? rupiah(modalTampil) : "belum diketahui"}${modalCatatan}\nHarga jual saat ini: *${rupiah(defaultPrice)}*\n\nBalasan provider:\n${order.raw_reply || "-"}`;
+  const text = `*${order.ref_id}*\n${order.product_code} → ${order.target}\nBayar: ${await labelBayar(env, order)}\nModal: ${modalTampil != null ? rupiah(modalTampil) : "belum diketahui"}${modalCatatan}\nHarga jual saat ini: *${rupiah(defaultPrice)}*\n\nBalasan provider:\n${order.raw_reply || "-"}`;
   const keyboard = [
     [{ text: `✅ Pakai ${rupiah(defaultPrice)}`, callback_data: `p:ok:${refId}` }],
     [{ text: "✏️ Ubah Harga", callback_data: `p:edit:${refId}` }],
@@ -516,11 +523,12 @@ async function lanjutKonfirmasiPpob(env, chatId, { refId, sellPrice, employeeId 
   if (!(Number(sellPrice) > 0)) {
     throw new Error("Harga jual belum diisi (Rp 0). Tekan ✏️ Ubah Harga lalu kirim harga jualnya, supaya transaksi tidak tercatat Rp 0.");
   }
-  const menuBtn = { inline_keyboard: [[{ text: "🏠 Menu Utama", callback_data: "m:main" }]] };
   if (order.paid_method === "utang") {
-    await finalizePpobOrder(env, { refId, sellPrice, employeeId });
-    await clearSession(env, chatId);
-    return { text: `✅ Dicatat dengan harga ${rupiah(sellPrice)} (utang). Struk *${refId}* sudah masuk laporan.`, reply_markup: menuBtn };
+    await setSession(env, chatId, "awaiting_ppob_utang", { refId, sellPrice });
+    return {
+      text: `Harga jual *${rupiah(sellPrice)}*\nBayar: ${await labelBayar(env, order)}\n\nCatat sebagai hutang?`,
+      reply_markup: { inline_keyboard: [[{ text: "✅ Simpan", callback_data: "p:u" }], [{ text: "❌ Batal", callback_data: `p:s:${refId}` }]] },
+    };
   }
   const { results: wallets } = await env.DB.prepare(
     "SELECT id, name FROM wallets WHERE type != 'distributor_ppob' ORDER BY id"
@@ -536,6 +544,35 @@ async function lanjutKonfirmasiPpob(env, chatId, { refId, sellPrice, employeeId 
       ],
     },
   };
+}
+
+async function labelBayar(env, order) {
+  if (order.paid_method !== "utang") return "Tunai";
+  const c = await env.DB.prepare("SELECT name FROM contacts WHERE id = ?").bind(order.contact_id).first();
+  return `Hutang — ${c?.name || "pelanggan"}`;
+}
+
+function tombolSetelahCatat(refId) {
+  return {
+    inline_keyboard: [[{ text: "✏️ Ubah Harga", callback_data: `p:kor:${refId}` }], [{ text: "🏠 Menu Utama", callback_data: "m:main" }]],
+  };
+}
+
+async function renderSudahDicatat(env, order) {
+  const tx = await cariTransaksiPpob(env, order.ref_id);
+  return {
+    text: `*${order.ref_id}* sudah dicatat.\n${order.product_code} → ${order.target}\nBayar: ${await labelBayar(env, order)}\nHarga jual: *${rupiah(tx ? tx.amount : order.sell_price)}*`,
+    reply_markup: tombolSetelahCatat(order.ref_id),
+  };
+}
+
+async function renderDaftarDicatat(env) {
+  const { results } = await env.DB.prepare(
+    "SELECT ref_id, product_code, target, sell_price FROM ppob_orders WHERE status = 'sukses' AND finalized = 1 ORDER BY created_at DESC, id DESC LIMIT 10"
+  ).all();
+  const keyboard = results.map((o) => [{ text: `${o.product_code} ${o.target} — ${rupiah(o.sell_price)}`, callback_data: `p:s:${o.ref_id}` }]);
+  keyboard.push([{ text: "🔙 Kembali", callback_data: "p:l:0" }]);
+  return { text: results.length ? "*10 transaksi terakhir* — pilih yang harganya mau diubah:" : "Belum ada transaksi.", reply_markup: { inline_keyboard: keyboard } };
 }
 
 // Eksekusi akhir pembayaran hutang dari bot (logika sama dengan web/mini app: debt.js).
@@ -819,6 +856,9 @@ async function renderLaporan(env, employee, periode, page) {
   };
 }
 
+// Helper yang dipinjamkan ke bot-catat.js.
+const helperCatat = { setSession, getSession, clearSession, ambilSesiSatuKali, tanyaDobel, rupiah, eksekusiOrderPpob };
+
 // ---------------------------------------------------------------------------
 // ROUTER: tombol ditekan (callback_query)
 // ---------------------------------------------------------------------------
@@ -843,6 +883,8 @@ export async function handleAdminCallback(env, callbackQuery) {
     if (ns === "m" && action === "main") {
       await clearSession(env, chatId);
       payload = { text: `Halo, *${employee.name}*! 👋\nMau kelola apa hari ini?`, reply_markup: mainMenuKeyboard(env, employee) };
+    } else if (ns === "ct" || ns === "tg") {
+      payload = await handleCatatCallback(env, helperCatat, chatId, employee, ns, action, arg);
     } else if (ns === "m" && action === "saldo") {
       payload = await renderSaldoDompet(env);
     } else if (ns === "m" && action === "dompet") {
@@ -934,11 +976,31 @@ export async function handleAdminCallback(env, callbackQuery) {
         payload = await selesaikanBayarHutang(env, chatId, employee, { contactId: d.contactId, nominal: d.nominal, walletId: d.walletId, kelebihan: d.kelebihan, konfirmasiDobel: true });
       } else if (d.aksi === "mutasi") {
         payload = await eksekusiMutasi(env, chatId, employee, { fromWalletId: d.fromWalletId, toWalletId: d.toWalletId, nominal: d.nominal, konfirmasiDobel: true });
+      } else if (d.aksi === "catat") {
+        payload = await simpanCatatan(env, helperCatat, chatId, employee, d.data, true);
       } else {
         throw new Error("Aksi konfirmasi tidak dikenal.");
       }
     } else if (ns === "p" && action === "l") {
       payload = await renderPpobList(env, Number(arg) || 0);
+    } else if (ns === "p" && action === "r") {
+      payload = await renderDaftarDicatat(env);
+    } else if (ns === "p" && action === "kor") {
+      await setSession(env, chatId, "awaiting_ppob_koreksi", { refId: arg });
+      payload = {
+        text: `Kirim harga jual baru untuk *${arg}* (angka saja, mis. 12000):`,
+        reply_markup: { inline_keyboard: [[{ text: "❌ Batal", callback_data: `p:s:${arg}` }]] },
+      };
+    } else if (ns === "p" && action === "u") {
+      const d = await ambilSesiSatuKali(env, chatId, "awaiting_ppob_utang");
+      if (!d) throw new Error("Konfirmasi ini sudah dipakai atau kedaluwarsa.");
+      await finalizePpobOrder(env, { refId: d.refId, sellPrice: d.sellPrice, employeeId: employee.id });
+      payload = { text: `✅ Hutang ${rupiah(d.sellPrice)} dicatat (*${d.refId}*).`, reply_markup: tombolSetelahCatat(d.refId) };
+    } else if (ns === "p" && action === "kok") {
+      const d = await ambilSesiSatuKali(env, chatId, "awaiting_ppob_koreksi_ok");
+      if (!d) throw new Error("Konfirmasi ini sudah dipakai atau kedaluwarsa.");
+      const r = await koreksiHargaPpob(env, { refId: d.refId, sellPrice: d.sellPrice, employee });
+      payload = { text: `✅ Harga *${d.refId}* diubah: ${rupiah(r.lama)} → *${rupiah(r.baru)}*.`, reply_markup: tombolSetelahCatat(d.refId) };
     } else if (ns === "p" && action === "s") {
       payload = await renderPpobConfirm(env, arg);
     } else if (ns === "p" && action === "ok") {
@@ -959,7 +1021,7 @@ export async function handleAdminCallback(env, callbackQuery) {
       const w = await env.DB.prepare("SELECT name FROM wallets WHERE id = ?").bind(Number(arg)).first();
       payload = {
         text: `✅ Dicatat dengan harga ${rupiah(sellPrice)}, uang masuk ke *${w?.name || "dompet"}*. Struk *${refId}* sudah masuk laporan.`,
-        reply_markup: { inline_keyboard: [[{ text: "🏠 Menu Utama", callback_data: "m:main" }]] },
+        reply_markup: tombolSetelahCatat(refId),
       };
     } else if (ns === "p" && action === "edit") {
       await setSession(env, chatId, "awaiting_ppob_price", { refId: arg });
@@ -1101,6 +1163,18 @@ export async function handleAdminSessionMessage(env, chatId, text) {
       chatId,
       `⏱️ Sesi sebelumnya sudah kedaluwarsa (lebih dari ${SESSION_TIMEOUT_MINUTES} menit tanpa balasan). Kirim /menu untuk mulai lagi.`
     );
+    return true;
+  }
+
+  if (session.state.startsWith("ct_")) {
+    let p;
+    try {
+      p = await handleCatatSession(env, helperCatat, chatId, session, text);
+    } catch (err) {
+      await clearSession(env, chatId);
+      p = { text: `⚠️ Gagal: ${err.message}`, reply_markup: { inline_keyboard: [[{ text: "🏠 Menu Utama", callback_data: "m:main" }]] } };
+    }
+    await sendTelegramMessage(token, chatId, p.text, { reply_markup: p.reply_markup });
     return true;
   }
 
@@ -1287,6 +1361,29 @@ export async function handleAdminSessionMessage(env, chatId, text) {
 
   if (session.state === "awaiting_debt_wallet" || session.state === "awaiting_debt_excess") {
     await sendTelegramMessage(token, chatId, "Silakan pilih lewat tombol di atas, atau kirim /menu untuk batal.");
+    return true;
+  }
+
+  if (session.state === "awaiting_ppob_price" || session.state === "awaiting_ppob_koreksi") {
+    // Jangan menebak: "12rb" tidak boleh terbaca sebagai Rp12.
+    if (!/^(rp\.?)?[\d.\s]+$/i.test(String(text).trim())) {
+      await sendTelegramMessage(token, chatId, "Harga tidak valid. Kirim angka saja, mis. 12000.");
+      return true;
+    }
+  }
+
+  if (session.state === "awaiting_ppob_koreksi") {
+    const { refId } = session.data;
+    if (!nominal) {
+      await sendTelegramMessage(token, chatId, "Harga tidak valid. Kirim angka saja, mis. 12000.");
+      return true;
+    }
+    const order = await env.DB.prepare("SELECT cost_price FROM ppob_orders WHERE ref_id = ?").bind(refId).first();
+    await setSession(env, chatId, "awaiting_ppob_koreksi_ok", { refId, sellPrice: nominal });
+    const rugi = order && nominal < order.cost_price ? "\n⚠️ Harga ini di bawah modal." : "";
+    await sendTelegramMessage(token, chatId, `Ubah harga *${refId}* jadi *${rupiah(nominal)}*?${rugi}`, {
+      reply_markup: { inline_keyboard: [[{ text: "✅ Simpan", callback_data: "p:kok" }], [{ text: "❌ Batal", callback_data: `p:s:${refId}` }]] },
+    });
     return true;
   }
 

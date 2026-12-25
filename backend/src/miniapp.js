@@ -2,6 +2,8 @@ import { Hono } from "hono";
 import { verifyTelegramInitData } from "./telegram-miniapp-auth.js";
 import { placePpobOrder, cekTagihan, finalizePpobOrder, kirimDepositPortalpulsa, formatBarisDeposit, checkDistributorBalance, batalkanDepositOtomatis } from "./ppob.js";
 import { DebtError, bayarHutang, titipUang, catatHutangManual } from "./debt.js";
+import { pasangRuteTransaksi } from "./miniapp-transaksi.js";
+import { isKodeCek } from "./bot-catat.js";
 import { DobelError, klaimTransaksi, kunciMutasi, jendelaTransaksi } from "./anti-dobel.js";
 
 // ---------------------------------------------------------------------------
@@ -109,6 +111,8 @@ miniapp.post("/contacts", async (c) => {
 // index.js POST /api/transactions type='mutation') tidak membatasi tipe
 // dompet: dompet distributor PPOB boleh jadi asal/tujuan mutasi, mis. buat
 // koreksi manual saldo distributor.
+pasangRuteTransaksi(miniapp);
+
 miniapp.get("/wallets", async (c) => {
   const includeAll = c.req.query("all") === "1";
   const { results } = await c.env.DB.prepare(
@@ -249,6 +253,9 @@ miniapp.post("/ppob/order", async (c) => {
   const { productCode, target, paidMethod, contactId, newProductProvider } = await c.req.json();
   if (!productCode || !target) return c.json({ ok: false, error: "productCode dan target wajib diisi" }, 400);
   const employee = c.get("employee");
+  // Kode CEK tagihan tidak boleh dikirim sebagai order/penjualan.
+  const produk = await c.env.DB.prepare("SELECT code, category FROM products WHERE code = ? AND provider = 'okeconnect'").bind(productCode).first();
+  if (newProductProvider !== "portalpulsa" && isKodeCek(produk)) return c.json({ ok: false, error: "Ini kode CEK tagihan. Pakai tab Transaksi → Cek & Bayar Tagihan." }, 400);
   try {
     // telegramChatId = chat karyawan ini sendiri, supaya kalau balasan provider
     // telat (Mini App sudah berhenti polling), cron tetap bisa mengabari balik.
